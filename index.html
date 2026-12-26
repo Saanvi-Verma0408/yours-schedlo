@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Yours Schedlo</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=Outfit:wght@500;600;700;800;900&family=Roboto:wght@500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+<body>
+
+  <!-- TOP BAR A: PUBLIC -->
+  <header class="topbar topbar-public" id="topbarPublic">
+    <button type="button" class="logo-btn" onclick="navigate('home')" aria-label="Home">
+      <img src="assets/logo.png" alt="Yours Schedlo" class="topbar-logo" />
+    </button>
+    <nav class="topbar-nav">
+      <button type="button" class="nav-btn active" data-nav="home" onclick="navigate('home')">Home</button>
+      <button type="button" class="nav-btn" data-nav="manual" onclick="navigate('manual')">Manual</button>
+      <button type="button" class="nav-btn" data-nav="signin" onclick="navigate('signin')">Account</button>
+    </nav>
+  </header>
+
+  <!-- TOP BAR B: APP -->
+  <header class="topbar topbar-app hidden" id="topbarApp">
+    <button type="button" class="logo-btn" onclick="navigate('home')" aria-label="Home">
+      <img src="assets/logo.png" alt="Yours Schedlo" class="topbar-logo" />
+    </button>
+    <nav class="topbar-nav">
+      <button type="button" class="nav-btn" data-nav="profile" onclick="navigate('profile')">Profile</button>
+
+      <div class="tasks-hover">
+        <button type="button" class="nav-btn" data-nav="tasks-daily" onclick="navigate('tasks-daily')">Tasks</button>
+        <div class="tasks-menu">
+          <button type="button" onclick="navigate('tasks-recurring')">Recurring</button>
+          <button type="button" onclick="navigate('tasks-daily')">Day-to-Day</button>
+        </div>
+      </div>
+
+      <button type="button" class="nav-btn" data-nav="schedule" onclick="navigate('schedule')">Your Schedule</button>
+      <button type="button" class="nav-btn" data-nav="focus" onclick="navigate('focus')">Focus</button>
+    </nav>
+  </header>
+
+  <!-- IN-APP LIMIT / ALERT BANNER -->
+  <div id="inAppBanner" class="limit-banner hidden">
+    <span id="inAppBannerText"></span>
+    <button type="button" onclick="dismissBanner()">✕</button>
+  </div>
+
+  <main class="page-root">
+
+    <!-- 1. HOME -->
+    <section id="page-home" class="page active">
+      <div class="home-layout">
+        <div class="home-left">
+          <img src="assets/logo.png" alt="Yours Schedlo" class="home-logo" />
+          <p class="home-subtitle">For the messy days</p>
+        </div>
+        <div class="home-right">
+          <img src="assets/hero-card.png" alt="Yours SHEDLO" class="home-card" />
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. MANUAL -->
+    <section id="page-manual" class="page">
+      <div class="manual-container">
+        <h1 class="manual-heading">Yours Manual</h1>
+
+        <div class="manual-box">
+          <h2>General</h2>
+          <ul>
+            <li>Enter all dates in the <span class="kw">YY-MM-DD</span> format</li>
+            <li>Enter all days as <span class="kw">short forms</span>- <span class="kw">Mon, Tue, Wed, Thurs, Fri</span></li>
+            <li>Enter all times in the <span class="kw">24 Hour clock</span> as <span class="kw">HH:MM</span></li>
+            <li>Enter time periods with an <span class="kw">en dash (–)</span>. For eg- <span class="kw">13:00–14:00</span></li>
+            <li>Separate information using a <span class="kw">semicolon (;)</span></li>
+            <li>Separate sub-information using a <span class="kw">comma (,)</span></li>
+            <li>Enter a <span class="kw">semicolon (;)</span> after a command followed by <span class="kw">Regenerate</span> to regenerate the schedule keeping the preceding command in mind.</li>
+          </ul>
+        </div>
+
+        <div class="manual-box">
+          <h2>Adding Recurring Events</h2>
+          <ul>
+            <li>Add unavailable times in the following format-
+              <br /><span class="kw">Days(s); Time(s)</span>
+              <br />With multiple days and times separated by <span class="kw">commas (,)</span></li>
+            <li>Enter recurring tasks in the following format-
+              <br /><span class="kw">Task Name; Day(s); Time(s)</span>
+              <br />With multiple days and times separated by <span class="kw">commas (,)</span></li>
+            <li>Only enter a <span class="kw">single task</span> in a single prompt</li>
+          </ul>
+        </div>
+
+        <div class="manual-box">
+          <h2>Adding Tasks</h2>
+          <ul>
+            <li>Enter each task in the following format-
+              <br /><span class="kw">Task Name; Day(s); Time(s); Deadline</span>
+              <br />With multiple days and times separated by <span class="kw">commas (,)</span></li>
+            <li>If any data is not available then simply write an <span class="kw">en dash (–)</span></li>
+            <li>If any task can only be performed before/after a previous one, in the time, enter <span class="kw">before/after [task name]</span></li>
+            <li>Enter unavailable times in the following format-
+              <br /><span class="kw">Date(s); Time(s)</span></li>
+            <li>Enter <span class="kw">Regenerate- Day(s)</span> to regenerate the schedule</li>
+            <li>Enter <span class="kw">Done- Task name</span> to mark a task as done. </li>
+          </ul>
+        </div>
+
+        <div class="manual-box">
+          <h2>Focus</h2>
+          <ul>
+            <li>Enter the <span class="kw">websites URLs</span> that you wish to have blocked in the following format-
+              <br /><span class="kw">Website(s) URL; Tasks</span>
+              <br />Where tasks stands for the tasks during which the site is to be blocked. You may enter <span class="kw">'t'</span> for all tasks
+              <br />With multiple tasks, separated by <span class="kw">commas (,)</span></li>
+            <li>For websites that need to be blocked after a specific usage time per day, during a task, or per session(s), enter the URL in the following format-
+              <br /><span class="kw">Mod- Website(s) URL; Time; Rate</span>
+              <br />Time with <span class="kw">'m'</span> for minutes, <span class="kw">'s'</span> for seconds, <span class="kw">'h'</span> for hours. Rate with numbers in numeric form for amount, <span class="kw">'ss'</span> if for session, the short form of the day if for day, the task name if for a specific task for <span class="kw">'t'</span> for all tasks.</li>
+            <li>If any data is not available then simply write an <span class="kw">en dash (–)</span></li>
+            <li>Enter <span class="kw">'start'</span> followed by the <span class="kw">task name or website URL</span> to start the focus.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. SIGN IN -->
+    <section id="page-signin" class="page">
+      <div class="oversized-stage">
+        <div class="oversized-word">SIGN IN</div>
+        <form class="auth-card" onsubmit="handleAuthSubmit(event, 'signin')">
+          <div class="field-group">
+            <label for="signinEmail">EMAIL ID</label>
+            <input id="signinEmail" type="email" required />
+          </div>
+          <div class="field-group">
+            <label for="signinPassword">PASSWORD</label>
+            <input id="signinPassword" type="password" required />
+          </div>
+          <button type="submit" class="btn-amber auth-submit">SIGN IN</button>
+
+          <button type="button" class="gsi-material-button" onclick="signInWithGoogle()">
+            <div class="gsi-material-button-state"></div>
+            <div class="gsi-material-button-content-wrapper">
+              <div class="gsi-material-button-icon">
+                <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style="display: block;">
+                  <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
+                  <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
+                  <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
+                  <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
+                  <path fill="none" d="M0 0h48v48H0z"></path>
+                </svg>
+              </div>
+              <span class="gsi-material-button-contents">Continue with Google</span>
+            </div>
+          </button>
+
+          <p class="auth-switch">Don’t Have an Account? <button type="button" onclick="navigate('signup')">SIGN UP</button></p>
+          <p id="signinStatus" class="status-line"></p>
+        </form>
+      </div>
+    </section>
+
+    <!-- 4. SIGN UP -->
+    <section id="page-signup" class="page">
+      <div class="oversized-stage">
+        <div class="oversized-word">SIGN UP</div>
+        <form class="auth-card" onsubmit="handleAuthSubmit(event, 'signup')">
+          <div class="field-group">
+            <label for="signupEmail">EMAIL ID</label>
+            <input id="signupEmail" type="email" required />
+          </div>
+          <div class="field-group">
+            <label for="signupPassword">PASSWORD</label>
+            <input id="signupPassword" type="password" required />
+          </div>
+          <button type="submit" class="btn-amber auth-submit">SIGN UP</button>
+
+          <button type="button" class="gsi-material-button" onclick="signInWithGoogle()">
+            <div class="gsi-material-button-state"></div>
+            <div class="gsi-material-button-content-wrapper">
+              <div class="gsi-material-button-icon">
+                <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style="display: block;">
+                  <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
+                  <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
+                  <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
+                  <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
+                  <path fill="none" d="M0 0h48v48H0z"></path>
+                </svg>
+              </div>
+              <span class="gsi-material-button-contents">Continue with Google</span>
+            </div>
+          </button>
+
+          <p class="auth-switch">Already Have an Account? <button type="button" onclick="navigate('signin')">SIGN IN</button></p>
+          <p id="signupStatus" class="status-line"></p>
+        </form>
+      </div>
+    </section>
+
+    <!-- 5. SET UP 1/2 -->
+    <section id="page-setup-1" class="page">
+      <div class="oversized-stage">
+        <div class="oversized-word">SET UP</div>
+        <div class="setup-card">
+          <div class="field-group">
+            <label for="setupName">YOUR NAME</label>
+            <input id="setupName" type="text" placeholder="Enter your name here..." />
+          </div>
+          <div class="field-group">
+            <label for="setupSleepHours">ENTER HOURS OF SLEEP</label>
+            <input id="setupSleepHours" type="text" placeholder="Enter your required hours of sleep here (8, 10, etc)..." />
+          </div>
+          <div class="field-group">
+            <label for="setupSleepTime">SELECT PREFERRED TIME OF SLEEP</label>
+            <input id="setupSleepTime" type="text" placeholder="Select your preferred time of sleep..." />
+          </div>
+          <div class="field-group">
+            <label for="setupFreeHours">ENTER NUMBER OF FREE HOURS REQUIRED (If Possible Given Tasks)</label>
+            <input id="setupFreeHours" type="text" placeholder="Enter your preferred number of free hours..." />
+          </div>
+          <div class="field-group">
+            <label for="setupProductive">ENTER YOUR PREFERRED PRODUCTIVE TIME</label>
+            <input id="setupProductive" type="text" placeholder="Enter your preferred time of productiveness (morning, evening, etc)..." />
+          </div>
+          <button type="button" class="btn-amber setup-next" onclick="saveSetupStep1()">NEXT</button>
+          <span class="step-num">1/2</span>
+        </div>
+        <div class="setup-footnote">YOU CAN EDIT THIS DATA LATER</div>
+      </div>
+    </section>
+
+    <!-- 6. SET UP 2/2 -->
+    <section id="page-setup-2" class="page">
+      <div class="oversized-stage">
+        <div class="oversized-word">SET UP</div>
+        <div class="chat-stage">
+          <div class="chat-box">
+            <div class="chat-header-green">ENTER RECURRING TASKS &amp; UNAVAILABLE TIMES</div>
+            <div id="setupChatFeed" class="chat-feed"></div>
+            <div class="chat-footer-bar">
+              <input id="setupChatInput" type="text" placeholder="Enter your recurring tasks and unavailable times here..." onkeydown="if(event.key==='Enter') sendChat('setup')" />
+              <button type="button" class="send-btn" onclick="sendChat('setup')" aria-label="Send">➤</button>
+              <span class="page-counter">2/2</span>
+            </div>
+          </div>
+          <div class="setup-footnote">YOU CAN EDIT THIS DATA LATER</div>
+          <div class="setup-triple-btns">
+            <button type="button" class="btn-ochre" onclick="navigate('setup-1')">PREVIOUS</button>
+            <button type="button" class="btn-amber" onclick="finishSetup()">DONE</button>
+            <button type="button" class="btn-ochre" onclick="navigate('profile')">LATER</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. PROFILE HUB -->
+    <section id="page-profile" class="page">
+      <div class="profile-wrap">
+        <h1 class="greeting">Hi <span id="hubName"></span>!</h1>
+        <div class="profile-panels">
+          <div class="hub-card left-hub">
+            <h2>YOUR SCHEDULES</h2>
+            <ul class="hub-links">
+              <li><button type="button" onclick="navigate('schedule')">Click to view All Incomplete Tasks</button></li>
+              <li><button type="button" onclick="navigate('schedule')">Click to view Today’s schedule</button></li>
+              <li><button type="button" onclick="navigate('schedule')">Click to view Tomorrow’s schedule</button></li>
+              <li><button type="button" onclick="navigate('schedule')">Click to view Overall Schedule</button></li>
+            </ul>
+          </div>
+          <div class="hub-card right-hub">
+            <h2>YOUR RECURRING TASKS</h2>
+            <ul id="hubRecurringList" class="hub-bullets"></ul>
+            <button type="button" class="btn-amber edit-pill" onclick="navigate('tasks-recurring')">EDIT</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 8. ENTER RECURRING TASKS -->
+    <section id="page-tasks-recurring" class="page">
+      <div class="oversized-stage">
+        <div class="oversized-word">EDIT</div>
+        <div class="chat-box app-chat-box">
+          <div class="chat-header-green">ENTER RECURRING TASKS</div>
+          <div id="recurringChatFeed" class="chat-feed"></div>
+          <div class="chat-footer-bar">
+            <input id="recurringChatInput" type="text" placeholder="Enter your recurring tasks and unavailable times here..." onkeydown="if(event.key==='Enter') sendChat('recurring')" />
+            <button type="button" class="send-btn" onclick="sendChat('recurring')" aria-label="Send">➤</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 9. ENTER DAY-TO-DAY TASKS -->
+    <section id="page-tasks-daily" class="page">
+      <div class="oversized-stage">
+        <div class="oversized-word">EDIT</div>
+        <div class="chat-box app-chat-box">
+          <div class="chat-header-green">ENTER DAY-TO-DAY TASKS</div>
+          <div id="dailyChatFeed" class="chat-feed"></div>
+          <div class="chat-footer-bar">
+            <input id="dailyChatInput" type="text" placeholder="Enter your day-to-day tasks and unavailable times here..." onkeydown="if(event.key==='Enter') sendChat('daily')" />
+            <button type="button" class="send-btn" onclick="sendChat('daily')" aria-label="Send">➤</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 10. YOURS SCHEDULE -->
+    <section id="page-schedule" class="page">
+      <div class="schedule-container">
+        <h1 class="schedule-heading">Yours Schedule</h1>
+
+        <div class="schedule-top-row">
+          <div class="ledger-block">
+            <div class="ledger-head">TOMORROW’S SCHEDULE</div>
+            <div class="grid-table cols-2" id="todayTableLeft"></div>
+            <div class="ledger-btns">
+              <button type="button" class="btn-amber" onclick="connectGoogleCalendar()">Add to Google Calendar</button>
+              <button type="button" class="btn-ochre" onclick="exportICS()">Download .ics File</button>
+            </div>
+          </div>
+
+          <div class="ledger-block">
+            <div class="ledger-head">TODAY’S SCHEDULE</div>
+            <div class="grid-table cols-2" id="todayTableRight"></div>
+            <div class="ledger-btns">
+              <button type="button" class="btn-amber" onclick="connectGoogleCalendar()">Add to Google Calendar</button>
+              <button type="button" class="btn-ochre" onclick="exportICS()">Download .ics File</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="ledger-block full-ledger">
+          <div class="ledger-head overall-head">
+            <span class="diag-corner">DATES<br />TIME +<br />TASK</span>
+            <span>OVERALL SCHEDULE</span>
+          </div>
+          <div class="grid-table cols-7" id="overallTable"></div>
+          <div class="ledger-btns">
+            <button type="button" class="btn-amber" onclick="connectGoogleCalendar()">Add to Google Calendar</button>
+            <button type="button" class="btn-ochre" onclick="exportICS()">Download .ics File</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 11. FOCUS -->
+    <section id="page-focus" class="page">
+      <div class="oversized-stage">
+        <div class="oversized-word">EDIT</div>
+        <div class="chat-box app-chat-box">
+          <div class="chat-header-green">ENTER FOCUS NEEDS</div>
+          <div id="focusChatFeed" class="chat-feed"></div>
+          <div class="chat-footer-bar">
+            <input id="focusChatInput" type="text" placeholder="Enter your focus URLs, times, days, etc..." onkeydown="if(event.key==='Enter') sendChat('focus')" />
+            <button type="button" class="send-btn" onclick="sendChat('focus')" aria-label="Send">➤</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

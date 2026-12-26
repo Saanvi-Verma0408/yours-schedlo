@@ -1,0 +1,1740 @@
+const SUPABASE_URL = 'https://gowjekaeguxdceibmzvg.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_BZjK8xyn-kXOQof6Y5yGRg_5rnXwtiy';
+const GOOGLE_CALENDAR_CLIENT_ID = '645737455340-nmvsj7nre5hqdgekrlkt5elj3p8vqicm.apps.googleusercontent.com';
+
+const supabaseClient =
+  window.supabase && SUPABASE_URL.startsWith('https://') && SUPABASE_ANON_KEY
+    ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
+    : null;
+
+const PUBLIC_PAGES = new Set(['home', 'manual', 'signin', 'signup', 'setup-1', 'setup-2']);
+const KEYWORD_PRESETS = {
+  email: 15, mail: 15, reply: 15, call: 20, meeting: 45,
+  study: 60, read: 45, essay: 90, report: 90, lab: 90,
+  code: 60, debug: 45, gym: 60, workout: 45, clean: 30, revise: 45, walk: 60
+};
+
+const DAY_NAME_TO_OFFSET = {
+  sun: 0, sunday: 0,
+  mon: 1, monday: 1,
+  tue: 2, tues: 2, tuesday: 2,
+  wed: 3, weds: 3, wednesday: 3,
+  thu: 4, thur: 4, thurs: 4, thursday: 4,
+  fri: 5, friday: 5,
+  sat: 6, saturday: 6
+};
+
+const SLEEP_PERIOD_START = {
+  morning: 7 * 60,
+  afternoon: 13 * 60,
+  evening: 19 * 60,
+  night: 3 * 60 + 30,
+  'late night': 24 * 60 + 30,
+  latenight: 24 * 60 + 30
+};
+
+const MAX_SLEEP_OVERRIDE_MIN = 4 * 60;
+
+let state = JSON.parse(localStorage.getItem('schedlo_v20')) || {
+  user: null,
+  profile: {
+    name: '',
+    setupComplete: false,
+    sleepHours: '7',
+    sleepWindow: 'night',
+    sleepStart: '03:30',
+    sleepEnd: '10:30',
+    sleepSplittability: 'no',
+    sleepOverridesByDay: {},
+    freeHours: '',
+    productiveTime: 'night',
+    unavailable: [],
+    freeBlocks: []
+  },
+  tasks: [],
+  schedule: [],
+  learning: {},
+  focusSites: [],
+  gcalSyncMap: {},
+  completedGCalSlots: []
+};
+
+if (!state.gcalSyncMap || typeof state.gcalSyncMap !== 'object') {
+  state.gcalSyncMap = {};
+}
+if (!Array.isArray(state.completedGCalSlots)) {
+  state.completedGCalSlots = [];
+}
+if (!state.profile.sleepOverridesByDay || typeof state.profile.sleepOverridesByDay !== 'object') {
+  state.profile.sleepOverridesByDay = {};
+}
+
+let pendingActualTaskId = null;
+let focusTimer = null;
+let siteElapsedSeconds = 0;
+let handlingAuthSession = false;
+let googleCalendarToken = null;
+
+function saveState() {
+  localStorage.setItem('schedlo_v20', JSON.stringify(state));
+}
+
+function localDateISO(offsetDays = 0) {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function addDaysISO(dateStr, offsetDays) {
+  const d = new Date(`${dateStr}T00:00:00`);
+  d.setDate(d.getDate() + offsetDays);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function toISODateOrNull(val) {
+  return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim()) ? val.trim() : null;
+}
+
+function nowMinutesOfDay() {
+  const d = new Date();
+  return d.getHours() * 60 + d.getMinutes();
+}
+
+function next10MinFloor(mins) {
+  return Math.ceil(mins / 10) * 10;
+}
+
+function normalizeSleepWindow(raw) {
+  const clean = (raw || '').trim().toLowerCase();
+  if (clean.includes('late')) return 'late night';
+  if (clean.includes('morn')) return 'morning';
+  if (clean.includes('after')) return 'afternoon';
+  if (clean.includes('even')) return 'evening';
+  if (clean.includes('night')) return 'night';
+  return clean || 'night';
+}
+
+function toMin(hhmm) {
+  const m = (hhmm || '07:00').match(/(\d{1,2}):(\d{2})/);
+  return m ? Number(m[1]) * 60 + Number(m[2]) : 420;
+}
+
+function toHHMM(mins) {
+  const wrapped = ((mins % (24 * 60)) + 24 * 60) % (24 * 60);
+  return `${String(Math.floor(wrapped / 60)).padStart(2, '0')}:${String(wrapped % 60).padStart(2, '0')}`;
+}
+
+function computeSleepBounds(sleepWindowLabel, sleepHoursRaw) {
+  const period = normalizeSleepWindow(sleepWindowLabel);
+  const hoursMatch = String(sleepHoursRaw || '').match(/(\d+(?:\.\d+)?)/);
+  const hours = hoursMatch ? Math.max(1, Math.min(16, parseFloat(hoursMatch[1]))) : 7;
+  const durationMin = Math.round(hours * 60);
+  const configuredStart = state.profile?.sleepStart && period === normalizeSleepWindow(state.profile.sleepWindow)
+    ? toMin(state.profile.sleepStart)
+    : (SLEEP_PERIOD_START[period] ?? (3 * 60 + 30));
+  const endMin = configuredStart + durationMin;
+
+  return {
+    period,
+    hours: String(hours),
+    startMin: configuredStart,
+    endMin,
+    sleepStart: toHHMM(configuredStart),
+    sleepEnd: toHHMM(endMin)
+  };
+}
+
+function getActiveDaySpan() {
+  const bounds = computeSleepBounds(state.profile.sleepWindow, state.profile.sleepHours);
+  const sleepStart = bounds.startMin % (24 * 60);
+  const sleepEnd = bounds.endMin % (24 * 60);
+  if (sleepStart > sleepEnd) return [sleepEnd, sleepStart];
+  return [sleepEnd, sleepStart + 24 * 60];
+}
+
+function mapChronotypeToPeak(val) {
+  const clean = (val || '').trim().toLowerCase();
+  if (clean.includes('night') || clean.includes('owl')) {
+    return { chronotype: 'night_owl', peak_start: '20:00:00', peak_end: '23:30:00' };
+  }
+  if (clean.includes('evening') || clean.includes('after')) {
+    return { chronotype: 'evening_lean', peak_start: '16:00:00', peak_end: '20:00:00' };
+  }
+  if (clean.includes('morning') || clean.includes('lark')) {
+    return { chronotype: 'morning_lark', peak_start: '09:00:00', peak_end: '12:00:00' };
+  }
+  return { chronotype: clean || 'night_owl', peak_start: '20:00:00', peak_end: '23:30:00' };
+}
+
+function mapSleepWindowToTimes(sleepWindowLabel, sleepHoursRaw) {
+  const bounds = computeSleepBounds(sleepWindowLabel, sleepHoursRaw);
+  return {
+    hours: bounds.hours,
+    sleep_start: `${bounds.sleepStart}:00`,
+    sleep_end: `${bounds.sleepEnd}:00`
+  };
+}
+
+function parseSplittability(raw) {
+  const clean = (raw || '').trim().toLowerCase();
+  if (clean === 'yes' || clean === 'y' || clean === 'true') return 'yes';
+  if (clean === 'no' || clean === 'n' || clean === 'false') return 'no';
+  return 'maybe';
+}
+
+function parseScheduleTokens(raw) {
+  const cleaned = (raw || '').trim().toLowerCase();
+  const dates = new Set();
+  const days = new Set();
+  if (!cleaned || cleaned === '–' || cleaned === '-' || cleaned === 'all' || cleaned === 't') {
+    return { dates, days, isAll: cleaned === 'all' || cleaned === 't' };
+  }
+
+  const dayKeys = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+  const today = new Date();
+  const parts = cleaned.split(',').map(p => p.trim()).filter(Boolean);
+
+  for (const part of parts) {
+    if (part === 'today') {
+      const iso = localDateISO(0);
+      dates.add(iso);
+      days.add(dayKeys[new Date(`${iso}T00:00:00`).getDay()]);
+      continue;
+    }
+    if (part === 'tomorrow' || part === 'tmrw' || part === 'tmr') {
+      const iso = localDateISO(1);
+      dates.add(iso);
+      days.add(dayKeys[new Date(`${iso}T00:00:00`).getDay()]);
+      continue;
+    }
+    if (/^\d{2}-\d{2}-\d{2}$/.test(part)) {
+      const [yy, mm, dd] = part.split('-');
+      const iso = `20${yy}-${mm}-${dd}`;
+      dates.add(iso);
+      days.add(dayKeys[new Date(`${iso}T00:00:00`).getDay()]);
+      continue;
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(part)) {
+      dates.add(part);
+      days.add(dayKeys[new Date(`${part}T00:00:00`).getDay()]);
+      continue;
+    }
+    const targetDow = DAY_NAME_TO_OFFSET[part];
+    if (targetDow !== undefined) {
+      days.add(dayKeys[targetDow]);
+      const delta = (targetDow - today.getDay() + 7) % 7;
+      dates.add(localDateISO(delta));
+    }
+  }
+
+  return { dates, days, isAll: false };
+}
+
+function resolveDayTokensToDates(rawDays) {
+  const parsed = parseScheduleTokens(rawDays);
+  if (parsed.isAll || !parsed.dates.size) return null;
+  return parsed.dates;
+}
+
+function parseTimeRangesToMinutes(raw) {
+  if (!raw) return [];
+  const matches = Array.from(String(raw).matchAll(/(\d{1,2}):(\d{2})\s*[-–]\s*(\d{1,2}):(\d{2})/g));
+  return matches.map(m => {
+    const start = Number(m[1]) * 60 + Number(m[2]);
+    let end = Number(m[3]) * 60 + Number(m[4]);
+    if (end <= start) end += 24 * 60;
+    return { start, end, minutes: end - start };
+  });
+}
+
+function parseTimeRangeToMinutes(raw) {
+  const ranges = parseTimeRangesToMinutes(raw);
+  if (!ranges.length) return null;
+  if (ranges.length === 1) return ranges[0];
+  const totalMinutes = ranges.reduce((sum, r) => sum + r.minutes, 0);
+  return { start: ranges[0].start, end: ranges[ranges.length - 1].end, minutes: totalMinutes, ranges };
+}
+
+function parseDeadlineValue(raw) {
+  const clean = (raw || '').trim();
+  if (!clean || clean === '–' || clean === '-') return null;
+
+  const todayISO = localDateISO(0);
+  const timeOnly = clean.match(/^(\d{1,2}):(\d{2})$/);
+  if (timeOnly) {
+    const hh = String(Number(timeOnly[1])).padStart(2, '0');
+    const mm = timeOnly[2];
+    const mins = Number(hh) * 60 + Number(mm);
+    return { raw: `${hh}:${mm}`, date: todayISO, minutes: mins, timeText: `${hh}:${mm}` };
+  }
+
+  const todayTime = clean.match(/^today\s+(\d{1,2}):(\d{2})$/i);
+  if (todayTime) {
+    const hh = String(Number(todayTime[1])).padStart(2, '0');
+    const mm = todayTime[2];
+    const mins = Number(hh) * 60 + Number(mm);
+    return { raw: `${hh}:${mm}`, date: todayISO, minutes: mins, timeText: `${hh}:${mm}` };
+  }
+
+  const tokens = parseScheduleTokens(clean);
+  const firstDate = Array.from(tokens.dates)[0] || null;
+  return { raw: clean, date: firstDate, minutes: null, timeText: null };
+}
+
+function effectiveDeadlineMinutes(task, activeSpan) {
+  const mins = task.deadlineMeta?.minutes;
+  if (typeof mins !== 'number') return null;
+  return mins;
+}
+
+function isUnavailableSlot(dateStr, startMin, endMin) {
+  const d = new Date(`${dateStr}T00:00:00`);
+  const dayKeys = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+  const todayKey = dayKeys[d.getDay()];
+
+  return (state.profile.unavailable || []).some(block => {
+    const hasDates = Array.isArray(block.dates) && block.dates.length > 0;
+    const hasDays = Array.isArray(block.days) && block.days.length > 0;
+    const matchesDate = hasDates && block.dates.includes(dateStr);
+    const matchesDay = !hasDates && (!hasDays || block.days.includes(todayKey));
+    if (!matchesDate && !matchesDay) return false;
+    const bStart = block.start;
+    const bEnd = block.end <= block.start ? block.end + 24 * 60 : block.end;
+    return startMin < bEnd && endMin > bStart;
+  });
+}
+
+function showBanner(msg) {
+  document.getElementById('inAppBannerText').textContent = msg;
+  document.getElementById('inAppBanner').classList.remove('hidden');
+  if ('Notification' in window && Notification.permission === 'granted') {
+    new Notification('Yours Schedlo', { body: msg });
+  }
+}
+
+function dismissBanner() {
+  document.getElementById('inAppBanner').classList.add('hidden');
+}
+
+function navigate(pageId) {
+  if (pageId === 'signup') sessionStorage.setItem('schedlo_auth_flow', 'signup');
+  if (pageId === 'signin') sessionStorage.setItem('schedlo_auth_flow', 'signin');
+
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  const target = document.getElementById(`page-${pageId}`);
+  if (target) target.classList.add('active');
+
+  const isPublic = PUBLIC_PAGES.has(pageId);
+  document.getElementById('topbarPublic').classList.toggle('hidden', !isPublic);
+  document.getElementById('topbarApp').classList.toggle('hidden', isPublic);
+
+  const activeBar = isPublic ? document.getElementById('topbarPublic') : document.getElementById('topbarApp');
+  activeBar.querySelectorAll('.nav-btn').forEach(btn => {
+    const nav = btn.dataset.nav;
+    const isMatch =
+      nav === pageId ||
+      (pageId === 'tasks-recurring' && nav === 'tasks-daily') ||
+      ((pageId === 'signin' || pageId === 'signup' || pageId === 'setup-1' || pageId === 'setup-2') && nav === 'signin');
+    btn.classList.toggle('active', isMatch);
+  });
+
+  if (pageId === 'setup-1') hydrateSetupStep1Inputs();
+  if (pageId === 'profile') renderProfileHub();
+  if (pageId === 'schedule') renderScheduleLedger();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+/* AUTH */
+async function handleAuthSubmit(e, mode) {
+  e.preventDefault();
+  sessionStorage.setItem('schedlo_auth_flow', mode);
+
+  const emailId = mode === 'signin' ? 'signinEmail' : 'signupEmail';
+  const passId = mode === 'signin' ? 'signinPassword' : 'signupPassword';
+  const statusId = mode === 'signin' ? 'signinStatus' : 'signupStatus';
+  const email = document.getElementById(emailId).value.trim();
+  const password = document.getElementById(passId).value;
+  const statusEl = document.getElementById(statusId);
+
+  if (supabaseClient) {
+    const res = mode === 'signin'
+      ? await supabaseClient.auth.signInWithPassword({ email, password })
+      : await supabaseClient.auth.signUp({ email, password });
+
+    if (res.error) {
+      statusEl.textContent = res.error.message;
+      return;
+    }
+    if (res.data?.user) {
+      state.user = { id: res.data.user.id, email: res.data.user.email };
+      saveState();
+      await ensureProfileRow(res.data.user);
+      await pullCloudState();
+    }
+  } else {
+    state.user = { id: 'local', email };
+    saveState();
+  }
+
+  navigate(mode === 'signup' ? 'setup-1' : 'profile');
+}
+
+async function signInWithGoogle() {
+  const activeSignup = document.getElementById('page-signup')?.classList.contains('active');
+  sessionStorage.setItem('schedlo_auth_flow', activeSignup ? 'signup' : 'signin');
+  sessionStorage.setItem('schedlo_oauth_pending', '1');
+
+  if (!supabaseClient) {
+    navigate(activeSignup ? 'setup-1' : 'profile');
+    return;
+  }
+  const { error } = await supabaseClient.auth.signInWithOAuth({
+    provider: 'google',
+    options: { redirectTo: window.location.origin }
+  });
+  if (error) {
+    document.getElementById('signinStatus').textContent = error.message;
+    document.getElementById('signupStatus').textContent = error.message;
+  }
+}
+
+/* SETUP 1/2 & 2/2 */
+function hydrateSetupStep1Inputs() {
+  const sleepInput = document.getElementById('setupSleepTime');
+  if (sleepInput) {
+    sleepInput.placeholder = 'morning, afternoon, evening, night, or late night';
+    sleepInput.value = state.profile.sleepWindow || '';
+  }
+  const nameInput = document.getElementById('setupName');
+  if (nameInput && !nameInput.value) nameInput.value = state.profile.name || '';
+  const hoursInput = document.getElementById('setupSleepHours');
+  if (hoursInput && !hoursInput.value) hoursInput.value = state.profile.sleepHours || '';
+  const freeInput = document.getElementById('setupFreeHours');
+  if (freeInput && !freeInput.value) freeInput.value = state.profile.freeHours || '';
+  const prodInput = document.getElementById('setupProductive');
+  if (prodInput && !prodInput.value) prodInput.value = state.profile.productiveTime || '';
+}
+
+function saveSetupStep1() {
+  const name = document.getElementById('setupName').value.trim();
+  const sleepHours = document.getElementById('setupSleepHours').value.trim() || '7';
+  const sleepWindow = normalizeSleepWindow(document.getElementById('setupSleepTime').value);
+  const freeHours = document.getElementById('setupFreeHours').value.trim();
+  const productiveTime = (document.getElementById('setupProductive').value.trim() || 'night').toLowerCase();
+
+  const bounds = computeSleepBounds(sleepWindow, sleepHours);
+
+  state.profile.name = name;
+  state.profile.sleepHours = bounds.hours;
+  state.profile.sleepWindow = bounds.period;
+  state.profile.sleepStart = bounds.sleepStart;
+  state.profile.sleepEnd = bounds.sleepEnd;
+  state.profile.freeHours = freeHours;
+  state.profile.productiveTime = productiveTime;
+
+  saveState();
+  generateSchedule();
+  pushAllToCloud();
+  navigate('setup-2');
+}
+
+function finishSetup() {
+  state.profile.setupComplete = true;
+  sessionStorage.removeItem('schedlo_auth_flow');
+  saveState();
+  generateSchedule();
+  renderProfileHub();
+  pushAllToCloud();
+  navigate('profile');
+}
+
+/* SPLIT & DROP HELPERS */
+function splitTaskById(taskId) {
+  const idx = state.tasks.findIndex(t => t.id === taskId);
+  if (idx === -1) return false;
+  const t = state.tasks[idx];
+  if (t.splittability === 'no' || t.estimatedMinutes < 30) return false;
+
+  const half = Math.max(15, Math.round(t.estimatedMinutes / 2));
+  const partA = { ...t, id: crypto.randomUUID(), title: `${t.title} (Part 1)`, estimatedMinutes: half, skipCount: 0 };
+  const partB = { ...t, id: crypto.randomUUID(), title: `${t.title} (Part 2)`, estimatedMinutes: Math.max(15, t.estimatedMinutes - half), skipCount: 0 };
+  state.tasks.splice(idx, 1, partA, partB);
+  state.schedule = state.schedule.filter(s => s.taskId !== taskId);
+  saveState();
+  generateSchedule();
+  renderProfileHub();
+  return true;
+}
+
+function dropTaskById(taskId) {
+  const task = state.tasks.find(t => t.id === taskId);
+  if (!task) return false;
+  task.status = 'dropped';
+  state.schedule = state.schedule.filter(s => s.taskId !== taskId);
+  saveState();
+  generateSchedule();
+  renderProfileHub();
+  return true;
+}
+
+/* MISSED-SLOT WATCHER */
+function checkOverdueSlots() {
+  const todayISO = localDateISO(0);
+  const nowMin = nowMinutesOfDay();
+  let changed = false;
+  let nagTask = null;
+
+  for (const slot of state.schedule) {
+    if (slot.isBreak || slot.date !== todayISO || slot.rolloverApplied) continue;
+    const task = state.tasks.find(t => t.id === slot.taskId && t.status === 'pending');
+    if (!task) continue;
+    if (task.deadlineMeta?.date === todayISO) continue;
+
+    const slotEnd = typeof slot.endMin === 'number' ? slot.endMin : toMin(slot.end);
+    if (nowMin > slotEnd) {
+      slot.rolloverApplied = true;
+      task.skipCount = (task.skipCount || 0) + 1;
+      task.estimatedMinutes = Math.min(240, Math.round(task.estimatedMinutes * 1.25));
+      task.deferredAfterOthers = true;
+      changed = true;
+      if (task.skipCount >= 2) nagTask = task;
+    }
+  }
+
+  if (changed) {
+    saveState();
+    generateSchedule(new Set([todayISO]));
+    renderProfileHub();
+    if (nagTask) {
+      const canSplit = nagTask.splittability !== 'no' && nagTask.estimatedMinutes >= 30;
+      showBanner(
+        canSplit
+          ? `"${nagTask.title}" keeps getting skipped (${nagTask.skipCount}x). Type "Split- ${nagTask.title}" or "Drop- ${nagTask.title}".`
+          : `"${nagTask.title}" is non-splittable and keeps getting skipped (${nagTask.skipCount}x). Type "Drop- ${nagTask.title}".`
+      );
+    }
+  }
+}
+
+/* CHAT ENGINES */
+function appendBubble(feedId, text, side) {
+  const feed = document.getElementById(feedId);
+  const div = document.createElement('div');
+  div.className = side === 'right' ? 'bubble-right' : 'bubble-left';
+  div.textContent = text;
+  feed.appendChild(div);
+  feed.scrollTop = feed.scrollHeight;
+}
+
+function parseDurationMinutes(text) {
+  const m = text.match(/(\d+)\s*(min|mins|minute|m|hr|hrs|hour|h)/i);
+  if (!m) return null;
+  const val = parseInt(m[1], 10);
+  return /h/i.test(m[2]) ? val * 60 : val;
+}
+
+function runTaskCommand(text, isRecurring, feedId) {
+  const trimmed = text.trim();
+  if (/^clear[-_\s]?unavail(able)?$/i.test(trimmed)) {
+    state.profile.unavailable = [];
+    saveState();
+    generateSchedule();
+    appendBubble(feedId, 'Cleared all unavailable time blocks and regenerated schedule.', 'left');
+    return;
+  }
+
+  if (/^reset[-_\s]?schedule$/i.test(trimmed)) {
+    state.tasks = [];
+    state.schedule = [];
+    state.completedGCalSlots = [];
+    saveState();
+    renderProfileHub();
+    renderScheduleLedger();
+    pushAllToCloud();
+    appendBubble(feedId, 'Cleared tasks and schedule slots.', 'left');
+    return;
+  }
+
+  const regenMatch = trimmed.match(/^regenerate\s*-\s*(.+)$/i);
+  if (regenMatch) {
+    const dayDates = resolveDayTokensToDates(regenMatch[1]);
+    generateSchedule(dayDates);
+    appendBubble(feedId, `Regenerated schedule for ${regenMatch[1].trim()}.`, 'left');
+    return;
+  }
+
+  const splitMatch = trimmed.match(/^split\s*-\s*(.+)$/i);
+  if (splitMatch) {
+    const q = splitMatch[1].trim().toLowerCase();
+    const task = state.tasks.find(t => t.status === 'pending' && t.title.toLowerCase().includes(q));
+    const ok = task && splitTaskById(task.id);
+    appendBubble(feedId, ok ? `Split "${task.title}" into two parts.` : `Couldn't split "${splitMatch[1].trim()}".`, 'left');
+    return;
+  }
+
+  const dropMatch = trimmed.match(/^drop\s*-\s*(.+)$/i);
+  if (dropMatch) {
+    const q = dropMatch[1].trim().toLowerCase();
+    const task = state.tasks.find(t => t.status === 'pending' && t.title.toLowerCase().includes(q));
+    const ok = task && dropTaskById(task.id);
+    appendBubble(feedId, ok ? `Dropped "${task.title}".` : `No pending task matched "${dropMatch[1].trim()}".`, 'left');
+    return;
+  }
+
+  const doneMatch = trimmed.match(/^done\s*-\s*(.+)$/i);
+  if (doneMatch) {
+    const query = doneMatch[1].trim().toLowerCase();
+    const matched = state.tasks.filter(t => t.status === 'pending' && t.title.toLowerCase().includes(query));
+    const matchedIds = new Set(matched.map(m => m.id));
+    const matchedSlots = state.schedule.filter(s => matchedIds.has(s.taskId));
+    const doneArchive = state.completedGCalSlots || (state.completedGCalSlots = []);
+
+    for (const s of matchedSlots) {
+      const key = slotSyncKey(s);
+      const existingIdx = doneArchive.findIndex(item => slotSyncKey(item) === key);
+      const entry = { ...s, status: 'done', completedAt: new Date().toISOString() };
+      if (existingIdx >= 0) doneArchive[existingIdx] = entry;
+      else doneArchive.push(entry);
+      if (state.gcalSyncMap?.[key]) {
+        delete state.gcalSyncMap[key].markedDone;
+      }
+    }
+
+    const targetDates = new Set(matchedSlots.map(s => s.date));
+    matched.forEach(t => { t.status = 'done'; t.deferredAfterOthers = false; });
+    state.schedule = state.schedule.filter(s => !matchedIds.has(s.taskId));
+    saveState();
+    generateSchedule(targetDates.size ? targetDates : new Set([localDateISO(0)]));
+    renderProfileHub();
+    appendBubble(
+      feedId,
+      matched.length
+        ? `Marked "${matched.map(m => m.title).join(', ')}" as done and regenerated that day's schedule.`
+        : `No pending task matched "${doneMatch[1].trim()}".`,
+      'left'
+    );
+    return;
+  }
+
+  if (pendingActualTaskId) {
+    if (/later/i.test(trimmed)) {
+      pendingActualTaskId = null;
+      appendBubble(feedId, 'Okay, I will ask later.', 'left');
+      return;
+    }
+    const mins = parseDurationMinutes(trimmed) || parseInt(trimmed.match(/\d+/)?.[0], 10);
+    const task = state.tasks.find(t => t.id === pendingActualTaskId);
+    if (task && mins > 0) {
+      const prev = state.learning[task.keyword] || { avgRatio: 1, count: 0 };
+      const count = prev.count + 1;
+      state.learning[task.keyword] = {
+        avgRatio: Number(((prev.avgRatio * prev.count + mins / task.estimatedMinutes) / count).toFixed(2)),
+        count
+      };
+      saveState();
+      pushAllToCloud();
+      appendBubble(feedId, `Updated moving average for ${task.keyword}.`, 'left');
+    }
+    pendingActualTaskId = null;
+    return;
+  }
+
+  const parts = trimmed.split(';').map(s => s.trim());
+
+  if (isRecurring && /^sleep$/i.test(parts[0] || '')) {
+    const sleepTokens = parseScheduleTokens(parts[1] || '');
+    const sleepRange = parseTimeRangeToMinutes(parts[2] || '');
+    if (!sleepRange) {
+      appendBubble(feedId, 'Please provide Sleep time as HH:MM-HH:MM (e.g. Sleep; mon, tue; 03:30-10:30; no).', 'left');
+      return;
+    }
+    const sleepSplit = parseSplittability(parts[3] || state.profile.sleepSplittability || 'no');
+    const hoursStr = String(Math.round((sleepRange.minutes / 60) * 100) / 100);
+    const overrides = state.profile.sleepOverridesByDay || (state.profile.sleepOverridesByDay = {});
+
+    if (sleepTokens.days.size > 0) {
+      for (const dayKey of sleepTokens.days) {
+        overrides[dayKey] = {
+          start: sleepRange.start,
+          end: sleepRange.end,
+          minutes: sleepRange.minutes,
+          splittability: sleepSplit
+        };
+      }
+    } else {
+      state.profile.sleepStart = toHHMM(sleepRange.start);
+      state.profile.sleepEnd = toHHMM(sleepRange.end);
+      state.profile.sleepHours = hoursStr;
+      state.profile.sleepSplittability = sleepSplit;
+    }
+
+    saveState();
+    generateSchedule();
+    renderProfileHub();
+    const dayLabel = sleepTokens.days.size ? Array.from(sleepTokens.days).join(', ') : 'default';
+    appendBubble(
+      feedId,
+      `Updated Sleep (${dayLabel}): ${toHHMM(sleepRange.start)}–${toHHMM(sleepRange.end)} (${sleepRange.minutes}m, split: ${sleepSplit}).`,
+      'left'
+    );
+    return;
+  }
+
+  const range = parseTimeRangeToMinutes(parts[1] || trimmed);
+  const whenTokens = parseScheduleTokens(parts[0] || '');
+  const looksLikeUnavailable =
+    Boolean(range) &&
+    (whenTokens.dates.size > 0 || whenTokens.days.size > 0) &&
+    !/\b(study|read|essay|report|lab|code|gym|email|revise|call|meeting|exemplar|phy|chem|bio|math|walk)\b/i.test(parts[0] || '');
+
+  if (looksLikeUnavailable) {
+    state.profile.unavailable.push({
+      days: Array.from(whenTokens.days),
+      dates: Array.from(whenTokens.dates),
+      start: range.start,
+      end: range.end,
+      label: trimmed
+    });
+    saveState();
+    generateSchedule();
+    appendBubble(feedId, `Saved unavailable time (${range.minutes}m) for ${parts[0]}.`, 'left');
+    return;
+  }
+
+  const title = (parts[0] || '').trim();
+  if (!title || title === '-' || title === '–') {
+    appendBubble(feedId, 'Please include a task name before the first semicolon.', 'left');
+    return;
+  }
+
+  const taskWhen = parseScheduleTokens(parts[1] || '');
+  const parsedRanges = parseTimeRangesToMinutes(parts[2] || '') || parseTimeRangesToMinutes(parts[1] || '');
+  const preferredRange = parseTimeRangeToMinutes(parts[2] || '') || parseTimeRangeToMinutes(parts[1] || '');
+
+  const lastPart = (parts[parts.length - 1] || '').trim().toLowerCase();
+  const hasExplicitSplitAtEnd = ['yes', 'y', 'true', 'no', 'n', 'false', 'maybe'].includes(lastPart);
+  const splittability = hasExplicitSplitAtEnd
+    ? parseSplittability(lastPart)
+    : parseSplittability(parts[4]);
+
+  const rawDeadlinePart = parts.length >= 4 && !(parts.length === 4 && hasExplicitSplitAtEnd)
+    ? parts[3]
+    : null;
+  const deadlineMeta = parseDeadlineValue(rawDeadlinePart);
+  const deadline = deadlineMeta ? deadlineMeta.raw : null;
+
+  const explicitDuration =
+    parseDurationMinutes(parts[2] || '') ||
+    parseDurationMinutes(parts[1] || '') ||
+    null;
+  const keyword = (title.toLowerCase().match(/\b(email|study|essay|report|lab|code|gym|revise|walk)\b/) || ['general'])[0];
+  const ratio = state.learning[keyword]?.avgRatio || 1;
+
+  let learnedEst;
+  if (parsedRanges.length > 1 && splittability === 'yes') {
+    learnedEst = parsedRanges.reduce((sum, r) => sum + r.minutes, 0);
+  } else if (preferredRange) {
+    learnedEst = preferredRange.minutes;
+  } else if (explicitDuration) {
+    learnedEst = Math.round(explicitDuration * ratio);
+  } else {
+    learnedEst = Math.round((KEYWORD_PRESETS[keyword] || 30) * ratio);
+  }
+
+  const pinnedDates = new Set(taskWhen.dates);
+  if (deadlineMeta?.date && !isRecurring) pinnedDates.add(deadlineMeta.date);
+
+  const newDays = Array.from(taskWhen.days);
+  const daysOverlap = (a, b) => {
+    const aHas = Array.isArray(a) && a.length > 0;
+    const bHas = Array.isArray(b) && b.length > 0;
+    if (!aHas && !bHas) return true;
+    if (!aHas || !bHas) return false;
+    return a.some(d => b.includes(d));
+  };
+
+  const existingMatches = state.tasks.filter(t => {
+    if (t.title.toLowerCase() !== title.toLowerCase()) return false;
+    if (Boolean(t.isRecurring) !== Boolean(isRecurring)) return false;
+    if (!isRecurring) return true;
+    return daysOverlap(t.targetDays, newDays);
+  });
+  const existingTask = existingMatches[0] || null;
+  const removedIds = new Set(existingMatches.map(t => t.id));
+
+  state.tasks = state.tasks.filter(t => !removedIds.has(t.id));
+  state.schedule = state.schedule.filter(s => !removedIds.has(s.taskId));
+
+  const task = {
+    id: existingTask ? existingTask.id : crypto.randomUUID(),
+    title,
+    isRecurring: Boolean(isRecurring),
+    targetDates: Array.from(pinnedDates),
+    targetDays: newDays,
+    preferredStart: preferredRange ? preferredRange.start : null,
+    preferredEnd: preferredRange ? preferredRange.end : null,
+    preferredRanges: parsedRanges.length ? parsedRanges : [],
+    deadlineMeta,
+    splittability,
+    deferredAfterOthers: false,
+    keyword,
+    importance: /urgent|high|important/i.test(trimmed) ? 5 : 3,
+    difficulty: /hard|difficult/i.test(trimmed) ? 5 : 3,
+    estimatedMinutes: learnedEst,
+    deadline,
+    skipCount: 0,
+    status: 'pending'
+  };
+
+  state.tasks.push(task);
+  saveState();
+  generateSchedule();
+  renderProfileHub();
+
+  const placedSlot = state.schedule.find(s => s.taskId === task.id);
+  const note = placedSlot?.deadlineMissed
+    ? ` (WARNING: could not fit ${learnedEst}m before ${deadline})`
+    : '';
+  const verb = existingTask ? 'Updated' : 'Added';
+  appendBubble(feedId, `${verb} "${title}" (${learnedEst}m, split: ${splittability})${note}.`, 'left');
+}
+
+function sendChat(channel) {
+  const map = {
+    setup: { input: 'setupChatInput', feed: 'setupChatFeed', recurring: true },
+    recurring: { input: 'recurringChatInput', feed: 'recurringChatFeed', recurring: true },
+    daily: { input: 'dailyChatInput', feed: 'dailyChatFeed', recurring: false },
+    focus: { input: 'focusChatInput', feed: 'focusChatFeed', focus: true }
+  };
+  const cfg = map[channel];
+  const input = document.getElementById(cfg.input);
+  const raw = input.value.trim();
+  if (!raw) return;
+  input.value = '';
+  appendBubble(cfg.feed, raw, 'right');
+
+  if (cfg.focus) {
+    const startMatch = raw.match(/^start\s+(.+)$/i);
+    if (startMatch) {
+      const target = startMatch[1].trim();
+      const limitMin = parseDurationMinutes(raw) || 10;
+      startUrlLimitTimer(target, limitMin);
+      appendBubble(cfg.feed, `Started timer for ${target} (${limitMin}m limit).`, 'left');
+      return;
+    }
+    const parts = raw.replace(/^mod-\s*/i, '').split(';').map(s => s.trim());
+    const domain = (parts[0] || '').replace(/^https?:\/\//, '');
+    const mins = parseDurationMinutes(parts[1] || '') || 10;
+    if (domain) {
+      state.focusSites.push({ domain, mode: /^mod-/i.test(raw) ? 'moderate' : 'blocked', maxMinutes: mins });
+      saveState();
+      pushAllToCloud();
+      appendBubble(cfg.feed, `Saved ${domain} (${mins}m).`, 'left');
+    }
+    return;
+  }
+
+  const trailingRegen = /;\s*regenerate\s*$/i.test(raw);
+  const precedingCommand = trailingRegen ? raw.replace(/;\s*regenerate\s*$/i, '').trim() : raw;
+
+  if (precedingCommand) {
+    runTaskCommand(precedingCommand, cfg.recurring, cfg.feed);
+  }
+  if (trailingRegen) {
+    generateSchedule();
+    appendBubble(cfg.feed, 'Regenerated schedule keeping your previous command in mind.', 'left');
+  }
+}
+
+function startUrlLimitTimer(url, limitMin) {
+  if (focusTimer) clearInterval(focusTimer);
+  siteElapsedSeconds = 0;
+  focusTimer = setInterval(() => {
+    siteElapsedSeconds += 1;
+    if (siteElapsedSeconds === limitMin * 60) {
+      showBanner(`You've used ${url} for ${limitMin} minutes — get back to work!`);
+    }
+  }, 1000);
+}
+
+/* PROFILE HUB */
+function renderProfileHub() {
+  const display = state.profile.name || state.user?.email?.split('@')[0] || 'there';
+  document.getElementById('hubName').textContent = display;
+
+  const rec = state.tasks.filter(t => t.status === 'pending' && t.isRecurring);
+  const list = document.getElementById('hubRecurringList');
+  list.innerHTML = rec.length
+    ? rec.map(t => `<li>${t.title} — ${t.estimatedMinutes}m</li>`).join('')
+    : '';
+}
+
+/* AUTO SLEEP SLOT PLACEMENT (ONLY ON DAYS WITH TASKS + UP TO 4H OVERRIDE) */
+function appendAutoSleepSlots(slots, taskDatesSet) {
+  const bounds = computeSleepBounds(state.profile.sleepWindow, state.profile.sleepHours);
+  const defaultSleepDur = Math.max(60, Math.round(parseFloat(bounds.hours || '7') * 60));
+  const defaultPreferredStart = SLEEP_PERIOD_START[bounds.period] ?? (3 * 60 + 30);
+  const dayKeys = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+  const overrides = state.profile.sleepOverridesByDay || {};
+  const todayISO = localDateISO(0);
+  const nowMin = nowMinutesOfDay();
+
+  const sortedDates = Array.from(taskDatesSet).sort();
+  for (const dateStr of sortedDates) {
+    const daySlots = slots.filter(s => s.date === dateStr && !s.isSleep);
+    if (!daySlots.length) continue;
+
+    const dowKey = dayKeys[new Date(`${dateStr}T00:00:00`).getDay()];
+    const dayOverride = overrides[dowKey];
+    const sleepDur = dayOverride?.minutes ? Math.max(60, dayOverride.minutes) : defaultSleepDur;
+    const preferredStart = typeof dayOverride?.start === 'number'
+      ? dayOverride.start % (24 * 60)
+      : defaultPreferredStart;
+    const preferredEnd = preferredStart + sleepDur;
+
+    const lastTaskEnd = Math.max(
+      ...daySlots.map(s => (typeof s.endMin === 'number' ? s.endMin : toMin(s.end)))
+    ) % (24 * 60);
+
+    const overlapsDay = (startMin, endMin) =>
+      daySlots.some(s => {
+        const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
+        const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
+        return startMin < sEnd && endMin > sStart;
+      });
+
+    const canFitAt = (cand) => {
+      const candEnd = cand + sleepDur;
+      if (candEnd <= 24 * 60) {
+        return !overlapsDay(cand, candEnd);
+      }
+      const part2End = candEnd - 24 * 60;
+      const nextDate = addDaysISO(dateStr, 1);
+      const nextDaySlots = slots.filter(s => s.date === nextDate && !s.isSleep);
+      const okNext = !nextDaySlots.some(s => {
+        const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
+        return 0 < sStart && part2End > sStart;
+      });
+      return !overlapsDay(cand, 24 * 60) && okNext;
+    };
+
+    const taskInSleepWindow = overlapsDay(preferredStart, preferredEnd);
+    const pastSleepStartToday =
+      dateStr === todayISO &&
+      nowMin >= preferredStart &&
+      nowMin <= preferredEnd + MAX_SLEEP_OVERRIDE_MIN;
+
+    let chosenStart = preferredStart;
+    if (taskInSleepWindow && pastSleepStartToday && canFitAt(lastTaskEnd)) {
+      chosenStart = lastTaskEnd;
+    } else if (!canFitAt(preferredStart)) {
+      const overlappingTasks = daySlots.filter(s => {
+        const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
+        const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
+        return preferredStart < sEnd && preferredEnd > sStart;
+      });
+      const latestOverrideEnd = overlappingTasks.length
+        ? Math.max(...overlappingTasks.map(s => (typeof s.endMin === 'number' ? s.endMin : toMin(s.end))))
+        : preferredStart;
+      const overrideDelta = latestOverrideEnd - preferredStart;
+
+      if (overrideDelta > 0 && overrideDelta <= MAX_SLEEP_OVERRIDE_MIN && canFitAt(latestOverrideEnd)) {
+        chosenStart = latestOverrideEnd;
+      } else {
+        const candidates = [];
+        for (let offset = 10; offset <= MAX_SLEEP_OVERRIDE_MIN; offset += 10) {
+          candidates.push((preferredStart + offset) % (24 * 60));
+          candidates.push((preferredStart - offset + 24 * 60) % (24 * 60));
+        }
+        for (let offset = MAX_SLEEP_OVERRIDE_MIN + 10; offset <= 720; offset += 10) {
+          candidates.push((preferredStart + offset) % (24 * 60));
+          candidates.push((preferredStart - offset + 24 * 60) % (24 * 60));
+        }
+        for (const cand of candidates) {
+          if (canFitAt(cand)) {
+            chosenStart = cand;
+            break;
+          }
+        }
+      }
+    }
+
+    const totalEnd = chosenStart + sleepDur;
+    if (totalEnd <= 24 * 60) {
+      slots.push({
+        taskId: null, title: 'Sleep', date: dateStr,
+        startMin: chosenStart, endMin: totalEnd,
+        start: toHHMM(chosenStart), end: toHHMM(totalEnd),
+        deadline: 'None', deadlineMeta: null, deadlineMissed: false,
+        isBreak: true, isSleep: true
+      });
+    } else {
+      slots.push({
+        taskId: null, title: 'Sleep', date: dateStr,
+        startMin: chosenStart, endMin: 24 * 60,
+        start: toHHMM(chosenStart), end: '24:00',
+        deadline: 'None', deadlineMeta: null, deadlineMissed: false,
+        isBreak: true, isSleep: true
+      });
+      const nextDate = addDaysISO(dateStr, 1);
+      const spillMin = totalEnd - 24 * 60;
+      slots.push({
+        taskId: null, title: 'Sleep (cont.)', date: nextDate,
+        startMin: 0, endMin: spillMin,
+        start: '00:00', end: toHHMM(spillMin),
+        deadline: 'None', deadlineMeta: null, deadlineMissed: false,
+        isBreak: true, isSleep: true
+      });
+    }
+  }
+}
+
+/* SCHEDULER & LEDGERS */
+function buildSlotsForDates(targetDatesSet) {
+  const todayISO = localDateISO(0);
+  const nowFloor = next10MinFloor(nowMinutesOfDay());
+  const isNightPeak = (state.profile.productiveTime || '').toLowerCase().includes('night');
+  const activeSpan = getActiveDaySpan();
+
+  const scoreTask = t => {
+    if (t.deferredAfterOthers) return -500;
+    let s = t.importance * 20 + t.difficulty * 5 + (t.deadline ? 40 : 0);
+    if (t.deadlineMeta?.date === todayISO) s += 150;
+    const effDead = effectiveDeadlineMinutes(t, activeSpan);
+    if (effDead != null && t.deadlineMeta?.date === todayISO) {
+      s += 220 - Math.min(160, Math.max(0, (effDead - activeSpan[0]) / 10));
+    }
+    return s;
+  };
+
+  const freeHoursNum = parseFloat(state.profile.freeHours) || 0;
+  const freeBufferMin = Math.round(freeHoursNum * 60);
+  const baseCursor = isNightPeak ? Math.max(activeSpan[0], 18 * 60) : activeSpan[0];
+
+  const dayKeys = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+  const pending = state.tasks.filter(t => t.status === 'pending').sort((a, b) => scoreTask(b) - scoreTask(a));
+  const pinnedTasks = pending.filter(t => Array.isArray(t.targetDates) && t.targetDates.length > 0);
+  const floatingTasks = pending.filter(t => !t.targetDates || t.targetDates.length === 0);
+
+  const slots = [];
+  const placedTaskDates = new Set();
+  const cursorsByDate = new Map();
+
+  const overlapsExisting = (dateStr, startMin, endMin) =>
+    slots.some(s => {
+      if (s.date !== dateStr) return false;
+      const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
+      const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
+      return startMin < sEnd && endMin > sStart;
+    });
+
+  const findLatestSlotBeforeDeadline = (dateStr, searchStart, dur, deadlineCeiling) => {
+    const floor = dateStr === todayISO ? Math.max(searchStart, nowFloor) : searchStart;
+    let probe = deadlineCeiling - dur;
+    while (probe >= floor) {
+      const probeEnd = probe + dur;
+      if (!isUnavailableSlot(dateStr, probe, probeEnd) && !overlapsExisting(dateStr, probe, probeEnd)) {
+        return { start: probe, end: probeEnd };
+      }
+      probe -= 10;
+    }
+    return null;
+  };
+
+  const pushSlot = (task, dateStr, startMin, endMin, deadlineMissed = false) => {
+    const key = `${task.id}::${dateStr}`;
+    if (placedTaskDates.has(key)) return;
+    placedTaskDates.add(key);
+    slots.push({
+      taskId: task.id,
+      title: task.title,
+      date: dateStr,
+      startMin,
+      endMin,
+      start: toHHMM(startMin),
+      end: toHHMM(endMin),
+      deadline: task.deadline || 'None',
+      deadlineMeta: task.deadlineMeta || null,
+      deadlineMissed,
+      isBreak: false
+    });
+  };
+
+  const placeInExplicitRanges = (task, dateStr, ranges) => {
+    let remaining = task.estimatedMinutes;
+    const placedSegments = [];
+    for (const r of ranges) {
+      if (remaining <= 0) break;
+      const segDur = Math.min(remaining, r.minutes);
+      if (segDur <= 0) continue;
+      if (!isUnavailableSlot(dateStr, r.start, r.start + segDur) && !overlapsExisting(dateStr, r.start, r.start + segDur)) {
+        placedSegments.push({ start: r.start, end: r.start + segDur });
+        remaining -= segDur;
+      }
+    }
+    if (remaining > 0) return false;
+    placedSegments.forEach((seg, idx) => {
+      const segTitle = placedSegments.length > 1 ? `${task.title} (${idx + 1}/${placedSegments.length})` : task.title;
+      slots.push({
+        taskId: task.id,
+        title: segTitle,
+        date: dateStr,
+        startMin: seg.start,
+        endMin: seg.end,
+        start: toHHMM(seg.start),
+        end: toHHMM(seg.end),
+        deadline: task.deadline || 'None',
+        deadlineMeta: task.deadlineMeta || null,
+        deadlineMissed: false,
+        isBreak: false
+      });
+    });
+    placedTaskDates.add(`${task.id}::${dateStr}`);
+    return true;
+  };
+
+  const placeOnDate = (task, dateStr) => {
+    if (placedTaskDates.has(`${task.id}::${dateStr}`)) return true;
+
+    const deadlineCeiling =
+      dateStr === task.deadlineMeta?.date ? effectiveDeadlineMinutes(task, activeSpan) : null;
+    const hasDeadline = deadlineCeiling != null;
+    const todayFloor = dateStr === todayISO ? nowFloor : 0;
+
+    if (task.splittability === 'yes' && Array.isArray(task.preferredRanges) && task.preferredRanges.length > 1) {
+      return placeInExplicitRanges(task, dateStr, task.preferredRanges);
+    }
+
+    if (!task.deferredAfterOthers && typeof task.preferredStart === 'number') {
+      const prefDur = typeof task.preferredEnd === 'number'
+        ? Math.max(10, task.preferredEnd - task.preferredStart)
+        : task.estimatedMinutes;
+      const prefEnd = task.preferredStart + prefDur;
+      const withinDeadline = !hasDeadline || prefEnd <= deadlineCeiling;
+      if (
+        withinDeadline &&
+        !isUnavailableSlot(dateStr, task.preferredStart, prefEnd) &&
+        !overlapsExisting(dateStr, task.preferredStart, prefEnd)
+      ) {
+        pushSlot(task, dateStr, task.preferredStart, prefEnd, false);
+        return true;
+      }
+    }
+
+    if (hasDeadline && !task.deferredAfterOthers) {
+      const dur = task.estimatedMinutes;
+      const tiers = [
+        [Math.max(activeSpan[0], todayFloor), Math.min(activeSpan[1] - freeBufferMin, deadlineCeiling)],
+        [Math.max(activeSpan[0], todayFloor), Math.min(activeSpan[1], deadlineCeiling)],
+        [Math.max(todayFloor, activeSpan[0] - 120), deadlineCeiling],
+        [todayFloor, deadlineCeiling]
+      ];
+
+      for (const [winStart, winEnd] of tiers) {
+        if (winEnd - winStart < dur) continue;
+        const found = findLatestSlotBeforeDeadline(dateStr, winStart, dur, winEnd);
+        if (found) {
+          pushSlot(task, dateStr, found.start, found.end, false);
+          return true;
+        }
+      }
+
+      const fallbackStart = Math.max(todayFloor, deadlineCeiling - dur);
+      pushSlot(task, dateStr, fallbackStart, Math.max(fallbackStart + dur, deadlineCeiling), true);
+      return true;
+    }
+
+    let cursor = Math.max(cursorsByDate.get(dateStr) ?? baseCursor, todayFloor);
+    while (
+      cursor + task.estimatedMinutes <= activeSpan[1] - freeBufferMin &&
+      (isUnavailableSlot(dateStr, cursor, cursor + task.estimatedMinutes) ||
+        overlapsExisting(dateStr, cursor, cursor + task.estimatedMinutes))
+    ) {
+      cursor += 10;
+    }
+    if (cursor + task.estimatedMinutes > activeSpan[1] - freeBufferMin) return false;
+
+    pushSlot(task, dateStr, cursor, cursor + task.estimatedMinutes, false);
+    cursorsByDate.set(dateStr, cursor + task.estimatedMinutes + 10);
+    return true;
+  };
+
+  for (const t of pinnedTasks) {
+    for (const d of t.targetDates) {
+      if (!targetDatesSet || targetDatesSet.has(d)) placeOnDate(t, d);
+    }
+  }
+
+  let offset = 0;
+  for (const t of floatingTasks) {
+    let placed = false;
+    for (let attempt = 0; attempt < 30 && !placed; attempt++) {
+      const dateStr = localDateISO(offset);
+      const dowKey = dayKeys[new Date(`${dateStr}T00:00:00`).getDay()];
+      const dayAllowed = !t.isRecurring || !t.targetDays?.length || t.targetDays.includes(dowKey);
+
+      if (dayAllowed && placeOnDate(t, dateStr)) {
+        placed = true;
+      } else {
+        offset += 1;
+      }
+    }
+  }
+
+  const taskDates = new Set(slots.filter(s => !s.isSleep).map(s => s.date));
+  appendAutoSleepSlots(slots, taskDates);
+
+  slots.sort((a, b) => (a.date === b.date ? (a.startMin ?? toMin(a.start)) - (b.startMin ?? toMin(b.start)) : a.date.localeCompare(b.date)));
+  return targetDatesSet ? slots.filter(s => targetDatesSet.has(s.date)) : slots;
+}
+
+function generateSchedule(targetDatesSet = null) {
+  if (!targetDatesSet) {
+    state.schedule = buildSlotsForDates(null);
+  } else {
+    const kept = state.schedule.filter(s => !targetDatesSet.has(s.date));
+    const rebuilt = buildSlotsForDates(targetDatesSet);
+    state.schedule = [...kept, ...rebuilt].sort((a, b) =>
+      a.date === b.date ? (a.startMin ?? toMin(a.start)) - (b.startMin ?? toMin(b.start)) : a.date.localeCompare(b.date)
+    );
+  }
+  saveState();
+  renderScheduleLedger();
+  pushAllToCloud();
+}
+
+function renderScheduleLedger() {
+  const todayStr = localDateISO(0);
+  const tomorrowStr = localDateISO(1);
+  const allSlots = state.schedule;
+
+  const tomorrowSlots = allSlots.filter(s => s.date === tomorrowStr);
+  const todaySlots = allSlots.filter(s => s.date === todayStr);
+
+  const left = document.getElementById('todayTableLeft');
+  const right = document.getElementById('todayTableRight');
+  const overall = document.getElementById('overallTable');
+
+  const fill2Col = (container, rows, count) => {
+    let html = '<div class="cell th">TIME</div><div class="cell th">TASK</div>';
+    for (let i = 0; i < count; i++) {
+      const r = rows[i];
+      const warn = r?.deadlineMissed ? ' warn' : '';
+      html += `<div class="cell${warn}">${r ? `${r.start}–${r.end}` : ''}</div><div class="cell${warn}">${r ? r.title : ''}</div>`;
+    }
+    container.innerHTML = html;
+  };
+
+  fill2Col(left, tomorrowSlots.slice(0, 4), 4);
+  fill2Col(right, todaySlots.slice(0, 6), 6);
+
+  const byDate = new Map();
+  for (const s of allSlots) {
+    if (!byDate.has(s.date)) byDate.set(s.date, []);
+    byDate.get(s.date).push(s);
+  }
+  const dates = Array.from(byDate.keys()).sort();
+  if (!dates.length) {
+    overall.style.gridTemplateColumns = '1fr';
+    overall.innerHTML = '<div class="cell th">NO SCHEDULED TASKS</div>';
+    return;
+  }
+
+  const maxRows = Math.max(...dates.map(d => byDate.get(d).length));
+  overall.style.gridTemplateColumns = `repeat(${dates.length}, minmax(150px, 1fr))`;
+
+  let oHtml = dates.map(d => `<div class="cell th">${d.slice(5)}</div>`).join('');
+  for (let r = 0; r < maxRows; r++) {
+    for (const d of dates) {
+      const slot = byDate.get(d)[r];
+      const warn = slot?.deadlineMissed ? ' warn' : '';
+      oHtml += `<div class="cell${warn}">${slot ? `${slot.start}–${slot.end} ${slot.title}` : ''}</div>`;
+    }
+  }
+  overall.innerHTML = oHtml;
+}
+
+function exportICS() {
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Yours Schedlo//EN'];
+  state.schedule.filter(s => !s.isBreak).forEach((s, i) => {
+    const d = s.date.replace(/-/g, '');
+    const endTime = s.end === '24:00' ? '2359' : s.end.replace(':', '');
+    lines.push('BEGIN:VEVENT', `UID:schedlo-${i}@local`, `DTSTART:${d}T${s.start.replace(':', '')}00`, `DTEND:${d}T${endTime}00`, `SUMMARY:${s.title}`, 'END:VEVENT');
+  });
+  lines.push('END:VCALENDAR');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([lines.join('\r\n')], { type: 'text/calendar' }));
+  a.download = 'yours-schedlo.ics';
+  a.click();
+}
+
+function waitForGIS(timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    if (window.google?.accounts?.oauth2) return resolve(window.google.accounts.oauth2);
+    const start = Date.now();
+    const timer = setInterval(() => {
+      if (window.google?.accounts?.oauth2) {
+        clearInterval(timer);
+        resolve(window.google.accounts.oauth2);
+      } else if (Date.now() - start >= timeoutMs) {
+        clearInterval(timer);
+        reject(new Error('Google Identity Services script failed to load.'));
+      }
+    }, 100);
+  });
+}
+
+async function requestGoogleCalendarToken() {
+  if (googleCalendarToken) return googleCalendarToken;
+  if (!GOOGLE_CALENDAR_CLIENT_ID) {
+    throw new Error('GOOGLE_CALENDAR_CLIENT_ID is empty.');
+  }
+  const oauth2 = await waitForGIS();
+  return new Promise((resolve, reject) => {
+    const tokenClient = oauth2.initTokenClient({
+      client_id: GOOGLE_CALENDAR_CLIENT_ID,
+      scope: 'https://www.googleapis.com/auth/calendar.events',
+      callback: resp => {
+        if (resp?.access_token) {
+          googleCalendarToken = resp.access_token;
+          resolve(resp.access_token);
+        } else {
+          reject(new Error(resp?.error || 'Google Calendar authorization failed.'));
+        }
+      }
+    });
+    tokenClient.requestAccessToken({ prompt: 'consent' });
+  });
+}
+
+function slotSyncKey(slot) {
+  if (slot.isSleep) {
+    const kind = /^sleep\s*\(cont\.\)/i.test(slot.title || '') ? 'sleep-cont' : 'sleep';
+    return `${kind}::${slot.date}`;
+  }
+  return `task::${slot.taskId || slot.title}::${slot.date}`;
+}
+
+function slotPayloadForGCal(slot, timeZone) {
+  const startISO = `${slot.date}T${slot.start}:00`;
+  const endISO = slot.end === '24:00' ? `${slot.date}T23:59:00` : `${slot.date}T${slot.end}:00`;
+  return {
+    summary: slot.title,
+    description: slot.deadline && slot.deadline !== 'None' ? `Deadline: ${slot.deadline}` : 'Synced by Yours Schedlo',
+    start: { dateTime: startISO, timeZone },
+    end: { dateTime: endISO, timeZone }
+  };
+}
+
+async function connectGoogleCalendar() {
+  const slots = state.schedule;
+  const syncMap = state.gcalSyncMap || (state.gcalSyncMap = {});
+  const doneArchive = state.completedGCalSlots || (state.completedGCalSlots = []);
+  const activeKeys = new Set();
+
+  if (!slots.length && !doneArchive.length && !Object.keys(syncMap).length) {
+    showBanner('No scheduled slots to sync with Google Calendar.');
+    return;
+  }
+
+  try {
+    const token = await requestGoogleCalendarToken();
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    let created = 0;
+    let updated = 0;
+    let deleted = 0;
+    let lastError = '';
+
+    for (const s of slots) {
+      const key = slotSyncKey(s);
+      activeKeys.add(key);
+      const body = slotPayloadForGCal(s, timeZone);
+      const fingerprint = JSON.stringify(body);
+      const existing = syncMap[key];
+
+      if (existing?.eventId) {
+        if (existing.fingerprint === fingerprint && !existing.markedDone) continue;
+
+        const patchRes = await fetch(
+          `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(existing.eventId)}`,
+          {
+            method: 'PATCH',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ ...body, colorId: null })
+          }
+        );
+
+        if (patchRes.ok) {
+          syncMap[key] = { eventId: existing.eventId, fingerprint, markedDone: false };
+          updated += 1;
+          continue;
+        }
+
+        if (patchRes.status === 401) {
+          googleCalendarToken = null;
+          const errData = await patchRes.json().catch(() => ({}));
+          lastError = errData?.error?.message || 'HTTP 401';
+          continue;
+        }
+      }
+
+      const postRes = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(body)
+      });
+
+      if (postRes.ok) {
+        const createdEvt = await postRes.json().catch(() => ({}));
+        if (createdEvt?.id) {
+          syncMap[key] = { eventId: createdEvt.id, fingerprint, markedDone: false };
+        }
+        created += 1;
+      } else {
+        const errData = await postRes.json().catch(() => ({}));
+        lastError = errData?.error?.message || `HTTP ${postRes.status}`;
+        if (postRes.status === 401) googleCalendarToken = null;
+      }
+    }
+
+    for (const dSlot of doneArchive) {
+      const key = slotSyncKey(dSlot);
+      const existing = syncMap[key];
+      if (!existing?.eventId) continue;
+      activeKeys.add(key);
+      if (existing.markedDone) continue;
+
+      const doneBody = {
+        ...slotPayloadForGCal(dSlot, timeZone),
+        summary: /^✓\s/.test(dSlot.title) ? dSlot.title : `✓ ${dSlot.title}`,
+        description: `Status: Done${dSlot.deadline && dSlot.deadline !== 'None' ? ` | Deadline: ${dSlot.deadline}` : ''}`,
+        colorId: '2'
+      };
+
+      const patchRes = await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(existing.eventId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(doneBody)
+        }
+      );
+
+      if (patchRes.ok) {
+        syncMap[key] = { ...existing, fingerprint: JSON.stringify(doneBody), markedDone: true };
+        updated += 1;
+      } else if (patchRes.status === 404 || patchRes.status === 410) {
+        delete syncMap[key];
+        activeKeys.delete(key);
+      } else if (patchRes.status === 401) {
+        googleCalendarToken = null;
+        const errData = await patchRes.json().catch(() => ({}));
+        lastError = errData?.error?.message || 'HTTP 401';
+      }
+    }
+
+    for (const [key, entry] of Object.entries(syncMap)) {
+      if (activeKeys.has(key) || !entry?.eventId) continue;
+      const delRes = await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(entry.eventId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` }
+        }
+      );
+      if (delRes.ok || delRes.status === 404 || delRes.status === 410) {
+        delete syncMap[key];
+        deleted += 1;
+      } else if (delRes.status === 401) {
+        googleCalendarToken = null;
+      }
+    }
+
+    saveState();
+
+    const summary = `${created} added, ${updated} updated, ${deleted} removed`;
+    showBanner(
+      lastError
+        ? `Google Calendar sync partial (${summary}) — ${lastError}.`
+        : `Google Calendar synced (${summary}).`
+    );
+  } catch (err) {
+    exportICS();
+    showBanner(`Could not sync with Google Calendar (${err.message}). Downloaded .ics fallback instead.`);
+  }
+}
+
+/* SUPABASE SYNC */
+async function ensureProfileRow(user) {
+  if (!supabaseClient || !user) return;
+  const fallbackName =
+    state.profile.name ||
+    user.user_metadata?.full_name ||
+    user.user_metadata?.name ||
+    '';
+  const { error } = await supabaseClient.from('profiles').upsert({
+    id: user.id,
+    email: user.email || '',
+    full_name: fallbackName
+  }, { onConflict: 'id' });
+  if (error) console.warn('profiles upsert error:', error.message);
+}
+
+async function pullCloudState() {
+  if (!supabaseClient) return null;
+  const { data: { user } } = await supabaseClient.auth.getUser();
+  if (!user) return null;
+  state.user = { id: user.id, email: user.email };
+
+  const [profRes, tasksRes, schedRes, learnRes, focusRes] = await Promise.all([
+    supabaseClient.from('profiles').select('*').eq('id', user.id).maybeSingle(),
+    supabaseClient.from('tasks').select('*').eq('user_id', user.id).order('created_at', { ascending: true }),
+    supabaseClient.from('schedule_slots').select('*').eq('user_id', user.id).order('slot_date', { ascending: true }),
+    supabaseClient.from('estimate_learning').select('*').eq('user_id', user.id),
+    supabaseClient.from('focus_sites').select('*').eq('user_id', user.id)
+  ]);
+
+  if (profRes.data) {
+    const p = profRes.data;
+    state.profile.name = p.full_name ?? state.profile.name;
+    state.profile.sleepStart = (p.sleep_start || '03:30').slice(0, 5);
+    state.profile.sleepEnd = (p.sleep_end || '10:30').slice(0, 5);
+
+    const startM = toMin(state.profile.sleepStart);
+    let endM = toMin(state.profile.sleepEnd);
+    if (endM <= startM) endM += 24 * 60;
+    state.profile.sleepHours = String(Math.round(((endM - startM) / 60) * 10) / 10);
+
+    if (p.chronotype === 'night_owl') {
+      state.profile.productiveTime = 'night';
+      state.profile.sleepWindow = 'night';
+    } else if (p.chronotype === 'evening_lean') {
+      state.profile.productiveTime = 'evening';
+      state.profile.sleepWindow = 'evening';
+    } else {
+      state.profile.productiveTime = 'morning';
+      state.profile.sleepWindow = 'morning';
+    }
+
+    if (Array.isArray(p.unavailable_blocks)) state.profile.unavailable = p.unavailable_blocks;
+    if (Array.isArray(p.extra_free_hours)) {
+      state.profile.freeBlocks = p.extra_free_hours;
+      const totalMins = p.extra_free_hours.reduce((sum, b) => sum + (Number(b.minutes) || 0), 0);
+      if (totalMins > 0) state.profile.freeHours = String(Math.round((totalMins / 60) * 10) / 10);
+    }
+    if (state.profile.name) state.profile.setupComplete = true;
+  }
+
+  if (!tasksRes.error) {
+    state.tasks = (tasksRes.data || []).map(t => {
+      const rawDeadline = t.deadline_time || t.deadline || null;
+      return {
+        id: t.id, title: t.title, isRecurring: Boolean(t.is_recurring),
+        targetDates: Array.isArray(t.target_dates) ? t.target_dates : [],
+        targetDays: Array.isArray(t.target_days) ? t.target_days : [],
+        splittability: parseSplittability(t.splittability),
+        deferredAfterOthers: false,
+        keyword: t.keyword || 'general',
+        importance: t.importance ?? 3, difficulty: t.difficulty ?? 3, estimatedMinutes: t.estimated_minutes ?? 30,
+        deadline: rawDeadline,
+        deadlineMeta: rawDeadline ? parseDeadlineValue(rawDeadline) : null,
+        skipCount: t.skip_count ?? 0, status: t.status || 'pending'
+      };
+    });
+  }
+
+  if (!schedRes.error) {
+    state.schedule = (schedRes.data || []).map(s => {
+      const rawDeadline = s.deadline_time_snapshot || s.deadline_snapshot || 'None';
+      const start = (s.start_time || '09:00').slice(0, 5);
+      const end = (s.end_time || '09:30').slice(0, 5);
+      const startMin = toMin(start);
+      let endMin = toMin(end);
+      if (endMin <= startMin) endMin += 24 * 60;
+      return {
+        taskId: s.task_id, title: s.title, date: s.slot_date,
+        start, end, startMin, endMin,
+        deadline: rawDeadline,
+        deadlineMeta: rawDeadline !== 'None' ? parseDeadlineValue(rawDeadline) : null,
+        deadlineMissed: false,
+        isBreak: Boolean(s.is_break),
+        isSleep: /^sleep/i.test(s.title || '')
+      };
+    });
+  }
+
+  if (!learnRes.error) {
+    state.learning = {};
+    for (const r of (learnRes.data || [])) {
+      state.learning[r.keyword] = { avgRatio: Number(r.avg_ratio) || 1, count: r.sample_count || 0 };
+    }
+  }
+
+  if (!focusRes.error) {
+    state.focusSites = (focusRes.data || []).map(f => ({
+      id: f.id, domain: f.domain, mode: f.mode, maxMinutes: f.max_minutes
+    }));
+  }
+
+  saveState();
+  renderProfileHub();
+  renderScheduleLedger();
+  return profRes.data;
+}
+
+async function pushAllToCloud() {
+  if (!supabaseClient) return;
+  const { data: { user } } = await supabaseClient.auth.getUser();
+  if (!user) return;
+
+  const sleepInfo = mapSleepWindowToTimes(state.profile.sleepWindow, state.profile.sleepHours);
+  const peakInfo = mapChronotypeToPeak(state.profile.productiveTime);
+
+  const freeNum = parseFloat(state.profile.freeHours);
+  const extraFreePayload =
+    Array.isArray(state.profile.freeBlocks) && state.profile.freeBlocks.length
+      ? state.profile.freeBlocks
+      : (!Number.isNaN(freeNum) && freeNum > 0 ? [{ hours: freeNum, minutes: Math.round(freeNum * 60) }] : []);
+
+  const { error: profErr } = await supabaseClient.from('profiles').upsert({
+    id: user.id,
+    email: user.email || '',
+    full_name: state.profile.name || '',
+    chronotype: peakInfo.chronotype,
+    peak_start: peakInfo.peak_start,
+    peak_end: peakInfo.peak_end,
+    sleep_start: sleepInfo.sleep_start,
+    sleep_end: sleepInfo.sleep_end,
+    unavailable_blocks: state.profile.unavailable || [],
+    extra_free_hours: extraFreePayload
+  }, { onConflict: 'id' });
+  if (profErr) console.warn('profiles push error:', profErr.message);
+
+  if (state.tasks.length) {
+    const taskPayload = state.tasks.map(t => ({
+      id: t.id, user_id: user.id, title: t.title, is_recurring: Boolean(t.isRecurring),
+      splittability: t.splittability || 'maybe',
+      target_dates: t.targetDates || [],
+      target_days: t.targetDays || [],
+      keyword: t.keyword || 'general', importance: t.importance, difficulty: t.difficulty,
+      estimated_minutes: t.estimatedMinutes,
+      deadline: toISODateOrNull(t.deadlineMeta?.date || t.deadline),
+      deadline_time: t.deadlineMeta?.timeText || null,
+      skip_count: t.skipCount || 0, status: t.status || 'pending'
+    }));
+    const { error: taskErr } = await supabaseClient.from('tasks').upsert(taskPayload, { onConflict: 'id' });
+    if (taskErr) console.warn('tasks push error:', taskErr.message, taskErr.details || '');
+  }
+
+  const { error: delErr } = await supabaseClient.from('schedule_slots').delete().eq('user_id', user.id);
+  if (delErr) console.warn('schedule_slots delete error:', delErr.message);
+
+  if (state.schedule.length) {
+    const validIds = new Set(state.tasks.map(t => t.id));
+    const slotPayload = state.schedule.map(s => ({
+      user_id: user.id,
+      task_id: s.taskId && validIds.has(s.taskId) ? s.taskId : null,
+      title: s.title, slot_date: s.date, start_time: s.start, end_time: s.end === '24:00' ? '23:59' : s.end,
+      is_break: Boolean(s.isBreak),
+      deadline_snapshot: toISODateOrNull(s.deadlineMeta?.date || s.deadline),
+      deadline_time_snapshot: s.deadlineMeta?.timeText || null
+    }));
+    const { error: slotErr } = await supabaseClient.from('schedule_slots').insert(slotPayload);
+    if (slotErr) console.warn('schedule_slots insert error:', slotErr.message, slotErr.details || '');
+  }
+
+  const learnRows = Object.entries(state.learning).map(([keyword, v]) => ({
+    user_id: user.id, keyword, avg_ratio: v.avgRatio, sample_count: v.count
+  }));
+  if (learnRows.length) {
+    const { error: learnErr } = await supabaseClient.from('estimate_learning').upsert(learnRows, { onConflict: 'user_id,keyword' });
+    if (learnErr) console.warn('estimate_learning push error:', learnErr.message);
+  }
+
+  await supabaseClient.from('focus_sites').delete().eq('user_id', user.id);
+  if (state.focusSites.length) {
+    const { error: focusErr } = await supabaseClient.from('focus_sites').insert(state.focusSites.map(f => ({
+      user_id: user.id, domain: f.domain, mode: f.mode, max_minutes: f.maxMinutes
+    })));
+    if (focusErr) console.warn('focus_sites insert error:', focusErr.message);
+  }
+}
+
+function consumeOAuthPendingFlag() {
+  const pending = sessionStorage.getItem('schedlo_oauth_pending') === '1';
+  const h = window.location.hash || '';
+  const q = window.location.search || '';
+  const hasCallbackParams = /access_token=|refresh_token=|error=/.test(h) || /[?&](code|error)=/.test(q);
+  return pending || hasCallbackParams;
+}
+
+async function handleOAuthReturn(session) {
+  if (!session?.user || handlingAuthSession) return;
+  handlingAuthSession = true;
+  try {
+    sessionStorage.removeItem('schedlo_oauth_pending');
+    state.user = { id: session.user.id, email: session.user.email };
+    saveState();
+
+    await ensureProfileRow(session.user);
+    const cloudProfile = await pullCloudState();
+    const flow = sessionStorage.getItem('schedlo_auth_flow');
+    const needsSetup = flow === 'signup' || (!cloudProfile?.full_name && !state.profile.setupComplete);
+
+    if (needsSetup) {
+      document.getElementById('setupName').value =
+        state.profile.name || session.user.user_metadata?.full_name || '';
+      hydrateSetupStep1Inputs();
+      navigate('setup-1');
+    } else {
+      sessionStorage.removeItem('schedlo_auth_flow');
+      navigate('profile');
+    }
+  } finally {
+    handlingAuthSession = false;
+  }
+}
+
+if (supabaseClient) {
+  supabaseClient.auth.onAuthStateChange((event, session) => {
+    if (!session?.user) return;
+    state.user = { id: session.user.id, email: session.user.email };
+    saveState();
+
+    if ((event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && consumeOAuthPendingFlag()) {
+      handleOAuthReturn(session).then(() => {
+        if (window.location.hash || window.location.search.includes('code=')) {
+          window.history.replaceState({}, document.title, window.location.pathname);
+        }
+      });
+    } else if (event === 'INITIAL_SESSION') {
+      pullCloudState();
+    }
+  });
+
+  supabaseClient.auth.getSession().then(({ data }) => {
+    if (data?.session?.user && consumeOAuthPendingFlag()) {
+      handleOAuthReturn(data.session);
+    }
+  });
+}
+
+hydrateSetupStep1Inputs();
+renderProfileHub();
+renderScheduleLedger();
+setInterval(checkOverdueSlots, 60000);
