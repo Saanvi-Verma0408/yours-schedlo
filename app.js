@@ -332,9 +332,134 @@ function parseTimeRangeToMinutes(raw) {
   return { start: ranges[0].start, end: ranges[ranges.length - 1].end, minutes: totalMinutes, ranges };
 }
 
+/* CADENCE DEADLINES: e.g. "1, 1month, year" | "2, 1 week, month" | "1, 2day, month" | "1, 2hour, day" */
+function normalizeCadenceUnit(raw) {
+  const u = (raw || '').trim().toLowerCase().replace(/\s+/g, '');
+  if (/^(h|hr|hrs|hour|hours)$/.test(u)) return 'hour';
+  if (/^(d|day|days)$/.test(u)) return 'day';
+  if (/^(w|wk|wks|week|weeks)$/.test(u)) return 'week';
+  if (/^(m|mo|mon|mth|mths|month|months)$/.test(u)) return 'month';
+  if (/^(y|yr|yrs|year|years)$/.test(u)) return 'year';
+  return null;
+}
+
+function parseCadenceDeadline(raw) {
+  const clean = (raw || '').trim();
+  if (!clean) return null;
+  const parts = clean.split(',').map(p => p.trim()).filter(Boolean);
+  if (parts.length !== 3) return null;
+
+  const count = Number(parts[0]);
+  if (!Number.isFinite(count) || count < 1 || count > 50) return null;
+
+  const stepMatch = parts[1].match(/^(\d+)?\s*([a-zA-Z]+)$/);
+  if (!stepMatch) return null;
+  const stepNum = Math.max(1, Number(stepMatch[1] || 1));
+  const intervalUnit = normalizeCadenceUnit(stepMatch[2]);
+  const scopeUnit = normalizeCadenceUnit(parts[2]);
+
+  if (!intervalUnit || !scopeUnit) return null;
+  return { raw: clean, count: Math.floor(count), stepNum, intervalUnit, scopeUnit };
+}
+
+function expandCadenceDates(cadence, startDateStr = localDateISO(0)) {
+  if (!cadence) return { dates: [], slotsPerDay: 1 };
+  const start = new Date(`${startDateStr}T00:00:00`);
+  const year = start.getFullYear();
+  const month = start.getMonth();
+  const day = start.getDate();
+
+  let end = new Date(start);
+  if (cadence.scopeUnit === 'day') {
+    end = new Date(year, month, day);
+  } else if (cadence.scopeUnit === 'week') {
+    const daysToEndOfWeek = 6 - start.getDay();
+    end = new Date(year, month, day + daysToEndOfWeek);
+  } else if (cadence.scopeUnit === 'month') {
+    end = new Date(year, month + 1, 0);
+  } else if (cadence.scopeUnit === 'year') {
+    end = new Date(year, 11, 31);
+  }
+
+  const formatISO = dt => {
+    const y = dt.getFullYear();
+    const m = String(dt.getMonth() + 1).padStart(2, '0');
+    const d = String(dt.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  };
+
+  if (cadence.intervalUnit === 'hour') {
+    const dates = [];
+    const cur = new Date(start);
+    while (cur <= end && dates.length < 60) {
+      dates.push(formatISO(cur));
+      cur.setDate(cur.getDate() + 1);
+    }
+    const slotsPerDay = Math.max(1, Math.min(8, Math.round((cadence.count * 24) / Math.max(1, cadence.stepNum))));
+    return { dates, slotsPerDay };
+  }
+
+  const dates = [];
+  const seen = new Set();
+  const addDate = dt => {
+    if (dt < start || dt > end) return;
+    const iso = formatISO(dt);
+    if (!seen.has(iso) && dates.length < 180) {
+      seen.add(iso);
+      dates.push(iso);
+    }
+  };
+
+  const cur = new Date(start);
+  let guard = 0;
+  while (cur <= end && guard < 366) {
+    guard += 1;
+    if (cadence.intervalUnit === 'month') {
+      for (let c = 0; c < cadence.count; c++) {
+        const dt = new Date(cur.getFullYear(), cur.getMonth(), Math.min(day + c * 2, new Date(cur.getFullYear(), cur.getMonth() + 1, 0).getDate()));
+        addDate(dt);
+      }
+      cur.setMonth(cur.getMonth() + cadence.stepNum);
+      cur.setDate(1);
+    } else if (cadence.intervalUnit === 'year') {
+      for (let c = 0; c < cadence.count; c++) {
+        addDate(new Date(cur.getFullYear(), month, Math.min(day + c, 28)));
+      }
+      cur.setFullYear(cur.getFullYear() + cadence.stepNum);
+    } else if (cadence.intervalUnit === 'week') {
+      for (let c = 0; c < cadence.count; c++) {
+        const offset = c * Math.max(1, Math.floor(7 / cadence.count));
+        addDate(new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + offset));
+      }
+      cur.setDate(cur.getDate() + cadence.stepNum * 7);
+    } else {
+      for (let c = 0; c < cadence.count; c++) {
+        addDate(new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + c));
+      }
+      cur.setDate(cur.getDate() + cadence.stepNum);
+    }
+  }
+
+  return { dates, slotsPerDay: 1 };
+}
+
 function parseDeadlineValue(raw) {
   const clean = (raw || '').trim();
   if (!clean || clean === '–' || clean === '-') return null;
+
+  const cadence = parseCadenceDeadline(clean);
+  if (cadence) {
+    const expanded = expandCadenceDates(cadence, localDateISO(0));
+    return {
+      raw: clean,
+      date: expanded.dates[0] || null,
+      dates: expanded.dates,
+      slotsPerDay: expanded.slotsPerDay,
+      cadence,
+      minutes: null,
+      timeText: null
+    };
+  }
 
   const todayISO = localDateISO(0);
   const mmddTime = clean.match(/^(\d{1,2})-(\d{1,2})[,\s]+(\d{1,2}):(\d{2})$/);
@@ -748,13 +873,11 @@ function handleIncompleteCommand(rawBody, feedId) {
   const baseTitle = (slot?.title || task?.title || parts[0]).replace(/\s*\(contd\.\)\s*$/i, '').trim();
 
   if (wantSplit) {
-    // 1. Mark current slot as done in Google Calendar archive
     if (slot) {
       archiveCompletedSlot(slot);
       state.schedule.splice(slotIdx, 1);
     }
 
-    // 2. Create a continuation task for another free slot
     const remainingMin = Math.max(15, task?.estimatedMinutes ? Math.max(15, Math.round(task.estimatedMinutes * 0.5)) : elapsedMin);
     const contTask = {
       id: crypto.randomUUID(),
@@ -796,7 +919,6 @@ function handleIncompleteCommand(rawBody, feedId) {
     return;
   }
 
-  // split = no: continue right now and shift later slots on that date
   const nowFloor = Math.max(slotStart, next10MinFloor(nowMinutesOfDay()));
   const newEnd = Math.min(24 * 60, nowFloor + Math.max(30, task?.estimatedMinutes || elapsedMin));
   const shiftDelta = Math.max(10, newEnd - slotEnd);
@@ -814,7 +936,6 @@ function handleIncompleteCommand(rawBody, feedId) {
     slot.end = toHHMM(newEnd);
     slot.title = `${baseTitle} (contd.)`;
 
-    // Shift subsequent non-sleep slots on the same date later
     for (const s of state.schedule) {
       if (s === slot || s.date !== targetDate || s.isSleep) continue;
       const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
@@ -1179,9 +1300,11 @@ function runTaskCommand(text, isRecurring, feedId) {
     ? parseSplittability(lastPart)
     : parseSplittability(parts[4]);
 
-  const rawDeadlinePart = parts.length >= 4 && !(parts.length === 4 && hasExplicitSplitAtEnd)
-    ? parts[3]
-    : null;
+  let rawDeadlinePart = null;
+  if (parts.length >= 4 && !(parts.length === 4 && hasExplicitSplitAtEnd)) {
+    const candidateDeadline = parts.slice(3, hasExplicitSplitAtEnd ? -1 : undefined).join(';').trim();
+    rawDeadlinePart = candidateDeadline || null;
+  }
   const deadlineMeta = parseDeadlineValue(rawDeadlinePart);
   const deadline = deadlineMeta ? deadlineMeta.raw : null;
 
@@ -1208,7 +1331,11 @@ function runTaskCommand(text, isRecurring, feedId) {
   }
 
   const pinnedDates = new Set(taskWhen.dates);
-  if (deadlineMeta?.date && !isRecurring) pinnedDates.add(deadlineMeta.date);
+  if (deadlineMeta?.dates?.length && !isRecurring) {
+    for (const d of deadlineMeta.dates) pinnedDates.add(d);
+  } else if (deadlineMeta?.date && !isRecurring) {
+    pinnedDates.add(deadlineMeta.date);
+  }
 
   const newDays = Array.from(taskWhen.days);
   const daysOverlap = (a, b) => {
@@ -1245,6 +1372,7 @@ function runTaskCommand(text, isRecurring, feedId) {
     preferredRanges: parsedRanges.length ? parsedRanges : [],
     relativeAnchor,
     deadlineMeta,
+    cadenceSlotsPerDay: deadlineMeta?.slotsPerDay || 1,
     splittability,
     deferredAfterOthers: false,
     keyword,
@@ -1269,7 +1397,10 @@ function runTaskCommand(text, isRecurring, feedId) {
   const slotNote = preferredRange
     ? `, slot: ${toHHMM(preferredRange.start)}–${toHHMM(preferredRange.end)}`
     : (relativeAnchor ? `, ${relativeAnchor.relation} "${relativeAnchor.targetTitle}"` : '');
-  appendBubble(feedId, `${verb} "${title}" (${learnedEst}m${slotNote}, split: ${splittability})${note}.`, 'left');
+  const cadenceNote = deadlineMeta?.cadence
+    ? ` across ${pinnedDates.size} date(s)`
+    : '';
+  appendBubble(feedId, `${verb} "${title}" (${learnedEst}m${slotNote}${cadenceNote}, split: ${splittability})${note}.`, 'left');
 }
 
 function sendChat(channel) {
@@ -1584,13 +1715,13 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     return null;
   };
 
-  const pushSlot = (task, dateStr, startMin, endMin, deadlineMissed = false, isRecurringAnchor = false) => {
-    const key = `${task.id}::${dateStr}`;
+  const pushSlot = (task, dateStr, startMin, endMin, deadlineMissed = false, isRecurringAnchor = false, segIndex = null) => {
+    const key = segIndex != null ? `${task.id}::${dateStr}::seg${segIndex}` : `${task.id}::${dateStr}`;
     if (placedTaskDates.has(key)) return;
     placedTaskDates.add(key);
     slots.push({
       taskId: task.id,
-      title: task.title,
+      title: segIndex != null ? `${task.title} (${segIndex + 1})` : task.title,
       date: dateStr,
       startMin,
       endMin,
@@ -1600,7 +1731,8 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       deadlineMeta: task.deadlineMeta || null,
       deadlineMissed,
       isBreak: false,
-      isRecurringAnchor
+      isRecurringAnchor,
+      segmentIndex: segIndex ?? undefined
     });
   };
 
@@ -1640,6 +1772,30 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
   };
 
   const placeOnDate = (task, dateStr, forceAnchor = false, deferIfAnchorMissing = false) => {
+    const repeatsPerDay = Math.max(1, Number(task.cadenceSlotsPerDay) || 1);
+    if (repeatsPerDay > 1 && !forceAnchor) {
+      let placedAny = false;
+      for (let i = 0; i < repeatsPerDay; i++) {
+        const key = `${task.id}::${dateStr}::seg${i}`;
+        if (placedTaskDates.has(key)) { placedAny = true; continue; }
+        const todayFloor = dateStr === todayISO ? nowFloor : 0;
+        let cursor = Math.max(cursorsByDate.get(dateStr) ?? baseCursor, todayFloor);
+        while (
+          cursor + task.estimatedMinutes <= activeSpan[1] - freeBufferMin &&
+          (isUnavailableSlot(dateStr, cursor, cursor + task.estimatedMinutes) ||
+            overlapsExisting(dateStr, cursor, cursor + task.estimatedMinutes))
+        ) {
+          cursor += 10;
+        }
+        if (cursor + task.estimatedMinutes <= activeSpan[1] - freeBufferMin) {
+          pushSlot(task, dateStr, cursor, cursor + task.estimatedMinutes, false, Boolean(task.isRecurring), i);
+          cursorsByDate.set(dateStr, cursor + task.estimatedMinutes + 10);
+          placedAny = true;
+        }
+      }
+      return placedAny;
+    }
+
     if (placedTaskDates.has(`${task.id}::${dateStr}`)) return true;
     if (task.isRecurring && isRecurringDoneOnDate(task.title, dateStr)) return true;
 
@@ -2379,7 +2535,8 @@ async function pullCloudState(forceReplace = false) {
         preferredStart: lt.preferredStart ?? ct.preferredStart ?? null,
         preferredEnd: lt.preferredEnd ?? ct.preferredEnd ?? null,
         preferredRanges: Array.isArray(lt.preferredRanges) ? lt.preferredRanges : [],
-        relativeAnchor: lt.relativeAnchor ?? null
+        relativeAnchor: lt.relativeAnchor ?? null,
+        cadenceSlotsPerDay: lt.cadenceSlotsPerDay ?? ct.deadlineMeta?.slotsPerDay ?? 1
       };
     });
   }
@@ -2462,7 +2619,7 @@ async function pushAllToCloud() {
       keyword: t.keyword || 'general', importance: t.importance, difficulty: t.difficulty,
       estimated_minutes: t.estimatedMinutes,
       deadline: toISODateOrNull(t.deadlineMeta?.date || t.deadline),
-      deadline_time: t.deadlineMeta?.timeText || null,
+      deadline_time: t.deadlineMeta?.timeText || t.deadline || null,
       skip_count: t.skipCount || 0, status: t.status || 'pending'
     }));
     const { error: taskErr } = await supabaseClient.from('tasks').upsert(taskPayload, { onConflict: 'id' });
@@ -2480,7 +2637,7 @@ async function pushAllToCloud() {
       title: s.title, slot_date: s.date, start_time: s.start, end_time: s.end === '24:00' ? '23:59' : s.end,
       is_break: Boolean(s.isBreak),
       deadline_snapshot: toISODateOrNull(s.deadlineMeta?.date || s.deadline),
-      deadline_time_snapshot: s.deadlineMeta?.timeText || null
+      deadline_time_snapshot: s.deadlineMeta?.timeText || s.deadline || null
     }));
     const { error: slotErr } = await supabaseClient.from('schedule_slots').insert(slotPayload);
     if (slotErr) console.warn('schedule_slots insert error:', slotErr.message, slotErr.details || '');
