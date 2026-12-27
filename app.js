@@ -108,6 +108,19 @@ function addDaysISO(dateStr, offsetDays) {
   return `${y}-${m}-${day}`;
 }
 
+function enumerateDatesInclusive(startISO, endISO, maxDays = 180) {
+  if (!startISO || !endISO) return [];
+  const out = [];
+  let cur = startISO;
+  let guard = 0;
+  while (cur <= endISO && guard < maxDays) {
+    out.push(cur);
+    cur = addDaysISO(cur, 1);
+    guard += 1;
+  }
+  return out;
+}
+
 function toISODateOrNull(val) {
   return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim()) ? val.trim() : null;
 }
@@ -228,6 +241,18 @@ function isExplicitTimeRangeToken(raw) {
   return /^\s*\d{1,2}:\d{2}\s*[-–]\s*\d{1,2}:\d{2}(\s*,\s*\d{1,2}:\d{2}\s*[-–]\s*\d{1,2}:\d{2})*\s*$/.test(raw || '');
 }
 
+function isDateOrDeadlineToken(raw) {
+  const c = (raw || '').trim().toLowerCase();
+  if (!c || c === '–' || c === '-') return false;
+  if (/^(today|tomorrow|tmrw|tmr|yesterday|prev|previous)$/.test(c)) return true;
+  if (/^\d{1,2}-\d{1,2}([,\s]+\d{1,2}:\d{2})?$/.test(c)) return true;
+  if (/^\d{2}-\d{2}-\d{2}$/.test(c)) return true;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(c)) return true;
+  if (/^\d{1,2}:\d{2}$/.test(c)) return true;
+  if (DAY_NAME_TO_OFFSET[c] !== undefined) return true;
+  return Boolean(parseCadenceDeadline(c));
+}
+
 function parseRelativeAnchor(raw) {
   const clean = (raw || '').trim();
   if (!clean) return null;
@@ -332,7 +357,7 @@ function parseTimeRangeToMinutes(raw) {
   return { start: ranges[0].start, end: ranges[ranges.length - 1].end, minutes: totalMinutes, ranges };
 }
 
-/* CADENCE DEADLINES: e.g. "1, 1month, year" | "2, 1 week, month" | "1, 2day, month" | "1, 2hour, day" */
+/* CADENCE DEADLINES */
 function normalizeCadenceUnit(raw) {
   const u = (raw || '').trim().toLowerCase().replace(/\s+/g, '');
   if (/^(h|hr|hrs|hour|hours)$/.test(u)) return 'hour';
@@ -1009,7 +1034,6 @@ function runTaskCommand(text, isRecurring, feedId) {
     }
 
     if (norm === 'tasks' || norm === 'task') {
-      // Only clear day-to-day (non-recurring) tasks; preserve recurring tasks & anchors
       const removedDaily = state.tasks.filter(t => !t.isRecurring);
       const removedIds = new Set(removedDaily.map(t => t.id));
       for (const t of removedDaily) {
@@ -1288,7 +1312,9 @@ function runTaskCommand(text, isRecurring, feedId) {
   const relativeAnchor = part1Rel || part2Rel || null;
 
   const part1IsTimeSlot = isExplicitTimeRangeToken(parts[1] || '');
-  const taskWhen = (part1IsTimeSlot || part1Rel)
+  const part1IsDurationOnly = Boolean(parseDurationMinutes(parts[1] || '')) && !parseScheduleTokens(parts[1] || '').dates.size && !parseScheduleTokens(parts[1] || '').days.size;
+
+  const taskWhen = (part1IsTimeSlot || part1Rel || part1IsDurationOnly)
     ? { dates: new Set([localDateISO(0)]), days: new Set(), isAll: false }
     : parseScheduleTokens(parts[1] || '');
 
@@ -1302,11 +1328,17 @@ function runTaskCommand(text, isRecurring, feedId) {
     ? parseSplittability(lastPart)
     : parseSplittability(parts[4]);
 
+  // Fix: detect deadline in parts[2] (e.g. "chem ch3 ex; 45m; 01-03; maybe") as well as parts[3+]
   let rawDeadlinePart = null;
+  const endIdx = hasExplicitSplitAtEnd ? parts.length - 1 : parts.length;
   if (parts.length >= 4 && !(parts.length === 4 && hasExplicitSplitAtEnd)) {
-    const candidateDeadline = parts.slice(3, hasExplicitSplitAtEnd ? -1 : undefined).join(';').trim();
+    const candidateDeadline = parts.slice(3, endIdx).join(';').trim();
     rawDeadlinePart = candidateDeadline || null;
   }
+  if (!rawDeadlinePart && !preferredRange && isDateOrDeadlineToken(parts[2] || '')) {
+    rawDeadlinePart = (parts[2] || '').trim();
+  }
+
   const deadlineMeta = parseDeadlineValue(rawDeadlinePart);
   const deadline = deadlineMeta ? deadlineMeta.raw : null;
 
@@ -1391,10 +1423,16 @@ function runTaskCommand(text, isRecurring, feedId) {
   generateSchedule({ preserveExisting: true });
   renderProfileHub();
 
-  const placedSlot = state.schedule.find(s => s.taskId === task.id);
-  const note = placedSlot?.deadlineMissed
-    ? ` (WARNING: no free slot fit ${learnedEst}m before ${deadline})`
-    : (!placedSlot && deadline ? ` (WARNING: no free slot fit ${learnedEst}m before ${deadline})` : '');
+  const placedSlots = state.schedule.filter(s => s.taskId === task.id);
+  const totalPlacedMin = placedSlots.reduce((sum, s) => {
+    const st = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
+    const en = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
+    return sum + Math.max(0, en - st);
+  }, 0);
+  const missedDeadline = placedSlots.some(s => s.deadlineMissed) || (deadline && totalPlacedMin < learnedEst);
+  const note = missedDeadline
+    ? ` (WARNING: only ${totalPlacedMin}/${learnedEst}m fit before ${deadline})`
+    : '';
   const verb = existingTask ? 'Updated' : 'Added';
   const slotNote = preferredRange
     ? `, slot: ${toHHMM(preferredRange.start)}–${toHHMM(preferredRange.end)}`
@@ -1449,7 +1487,7 @@ function sendChat(channel) {
   if (trailingRegen) {
     state.shuffleSeed = (state.shuffleSeed || 1) + 1;
     generateSchedule({ preserveExisting: false, shuffleFloating: true });
-    appendBubble(cfg.feed, 'Regenerated and shuffled non-recurring tasks.', 'left');
+    appendBubble(feedId, 'Regenerated and shuffled non-recurring tasks.', 'left');
   }
 }
 
@@ -1476,7 +1514,7 @@ function renderProfileHub() {
     : '';
 }
 
-/* AUTO SLEEP SLOT PLACEMENT */
+/* AUTO SLEEP SLOT PLACEMENT (supports up to 4h compromise/trimming) */
 function appendAutoSleepSlots(slots, taskDatesSet) {
   const bounds = computeSleepBounds(state.profile.sleepWindow, state.profile.sleepHours);
   const defaultSleepDur = Math.max(60, Math.round(parseFloat(bounds.hours || '7') * 60));
@@ -1500,10 +1538,6 @@ function appendAutoSleepSlots(slots, taskDatesSet) {
       : defaultPreferredStart;
     const preferredEnd = preferredStart + sleepDur;
 
-    const lastTaskEnd = Math.max(
-      ...daySlots.map(s => (typeof s.endMin === 'number' ? s.endMin : toMin(s.end)))
-    ) % (24 * 60);
-
     const overlapsDay = (startMin, endMin) =>
       daySlots.some(s => {
         const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
@@ -1511,8 +1545,8 @@ function appendAutoSleepSlots(slots, taskDatesSet) {
         return startMin < sEnd && endMin > sStart;
       });
 
-    const canFitAt = (cand) => {
-      const candEnd = cand + sleepDur;
+    const canFitAt = (cand, dur = sleepDur) => {
+      const candEnd = cand + dur;
       if (candEnd <= 24 * 60) {
         return !overlapsDay(cand, candEnd);
       }
@@ -1533,41 +1567,50 @@ function appendAutoSleepSlots(slots, taskDatesSet) {
       nowMin <= preferredEnd + MAX_SLEEP_OVERRIDE_MIN;
 
     let chosenStart = preferredStart;
-    if (taskInSleepWindow && pastSleepStartToday && canFitAt(lastTaskEnd)) {
-      chosenStart = lastTaskEnd;
-    } else if (!canFitAt(preferredStart)) {
-      const overlappingTasks = daySlots.filter(s => {
-        const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
-        const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
-        return preferredStart < sEnd && preferredEnd > sStart;
-      });
-      const latestOverrideEnd = overlappingTasks.length
-        ? Math.max(...overlappingTasks.map(s => (typeof s.endMin === 'number' ? s.endMin : toMin(s.end))))
-        : preferredStart;
-      const overrideDelta = latestOverrideEnd - preferredStart;
+    let chosenDur = sleepDur;
 
-      if (overrideDelta > 0 && overrideDelta <= MAX_SLEEP_OVERRIDE_MIN && canFitAt(latestOverrideEnd)) {
-        chosenStart = latestOverrideEnd;
-      } else {
-        const candidates = [];
-        for (let offset = 10; offset <= MAX_SLEEP_OVERRIDE_MIN; offset += 10) {
-          candidates.push((preferredStart + offset) % (24 * 60));
-          candidates.push((preferredStart - offset + 24 * 60) % (24 * 60));
-        }
-        for (let offset = MAX_SLEEP_OVERRIDE_MIN + 10; offset <= 720; offset += 10) {
-          candidates.push((preferredStart + offset) % (24 * 60));
-          candidates.push((preferredStart - offset + 24 * 60) % (24 * 60));
-        }
-        for (const cand of candidates) {
-          if (canFitAt(cand)) {
-            chosenStart = cand;
-            break;
-          }
-        }
+    if (taskInSleepWindow && pastSleepStartToday) {
+      const lastTaskEnd = Math.max(
+        ...daySlots.map(s => (typeof s.endMin === 'number' ? s.endMin : toMin(s.end)))
+      ) % (24 * 60);
+      if (canFitAt(lastTaskEnd, sleepDur)) {
+        chosenStart = lastTaskEnd;
       }
     }
 
-    const totalEnd = chosenStart + sleepDur;
+    if (!canFitAt(chosenStart, chosenDur)) {
+      const candidates = [];
+      for (let offset = 10; offset <= 720; offset += 10) {
+        candidates.push((preferredStart + offset) % (24 * 60));
+        candidates.push((preferredStart - offset + 24 * 60) % (24 * 60));
+      }
+      let shifted = false;
+      for (const cand of candidates) {
+        if (canFitAt(cand, sleepDur)) {
+          chosenStart = cand;
+          shifted = true;
+          break;
+        }
+      }
+      // If still blocked, compromise sleep up to 4 hours (min 3h sleep)
+      if (!shifted) {
+        const minSleepDur = Math.max(180, sleepDur - MAX_SLEEP_OVERRIDE_MIN);
+        for (let d = sleepDur - 10; d >= minSleepDur; d -= 10) {
+          for (const cand of [preferredStart, ...candidates]) {
+            if (canFitAt(cand, d)) {
+              chosenStart = cand;
+              chosenDur = d;
+              shifted = true;
+              break;
+            }
+          }
+          if (shifted) break;
+        }
+      }
+      if (!shifted) continue;
+    }
+
+    const totalEnd = chosenStart + chosenDur;
     if (totalEnd <= 24 * 60) {
       slots.push({
         taskId: null, title: 'Sleep', date: dateStr,
@@ -1634,13 +1677,13 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
   const dayKeys = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
   const pending = state.tasks.filter(t => t.status === 'pending' && !state.clearedTaskIds.includes(t.id));
 
-  const hasDeadlineMins = t => effectiveDeadlineMinutes(t) != null;
+  const hasDeadlineDateOrMins = t => Boolean(t.deadlineMeta?.date) || effectiveDeadlineMinutes(t) != null;
 
   const anchoredRecurring = pending.filter(t => t.isRecurring && typeof t.preferredStart === 'number');
   const floatingRecurring = pending.filter(t => t.isRecurring && typeof t.preferredStart !== 'number');
-  const deadlineTasks = pending.filter(t => !t.isRecurring && hasDeadlineMins(t));
-  const pinnedTasks = pending.filter(t => !t.isRecurring && !hasDeadlineMins(t) && Array.isArray(t.targetDates) && t.targetDates.length > 0);
-  let floatingTasks = pending.filter(t => !t.isRecurring && !hasDeadlineMins(t) && (!t.targetDates || t.targetDates.length === 0));
+  const deadlineTasks = pending.filter(t => !t.isRecurring && hasDeadlineDateOrMins(t));
+  const pinnedTasks = pending.filter(t => !t.isRecurring && !hasDeadlineDateOrMins(t) && Array.isArray(t.targetDates) && t.targetDates.length > 0);
+  let floatingTasks = pending.filter(t => !t.isRecurring && !hasDeadlineDateOrMins(t) && (!t.targetDates || t.targetDates.length === 0));
 
   if (shuffleFloating) {
     floatingTasks = seededShuffle(floatingTasks, state.shuffleSeed || 1);
@@ -1672,13 +1715,16 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     }
   };
 
-  const pushSlot = (task, dateStr, startMin, endMin, deadlineMissed = false, isRecurringAnchor = false, segIndex = null) => {
+  const pushSlot = (task, dateStr, startMin, endMin, deadlineMissed = false, isRecurringAnchor = false, segIndex = null, labelSuffix = '') => {
     const key = segIndex != null ? `${task.id}::${dateStr}::seg${segIndex}` : `${task.id}::${dateStr}`;
     if (placedTaskDates.has(key)) return;
     placedTaskDates.add(key);
+    const title = labelSuffix
+      ? `${task.title} ${labelSuffix}`
+      : (segIndex != null ? `${task.title} (${segIndex + 1})` : task.title);
     slots.push({
       taskId: task.id,
-      title: segIndex != null ? `${task.title} (${segIndex + 1})` : task.title,
+      title,
       date: dateStr,
       startMin,
       endMin,
@@ -1715,12 +1761,13 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     }
   }
 
-  const findEarliestSlotBeforeDeadline = (dateStr, searchStart, dur, deadlineCeiling) => {
+  const findEarliestSlotInRange = (dateStr, searchStart, dur, ceiling, allowUnavailable = false) => {
     const floor = dateStr === todayISO ? Math.max(searchStart, nowFloor) : searchStart;
     let probe = floor;
-    while (probe + dur <= deadlineCeiling) {
+    while (probe + dur <= ceiling) {
       const probeEnd = probe + dur;
-      if (!isUnavailableSlot(dateStr, probe, probeEnd) && !overlapsExisting(dateStr, probe, probeEnd)) {
+      const unavailOK = allowUnavailable || !isUnavailableSlot(dateStr, probe, probeEnd);
+      if (unavailOK && !overlapsExisting(dateStr, probe, probeEnd)) {
         return { start: probe, end: probeEnd };
       }
       probe += 10;
@@ -1796,6 +1843,133 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     return true;
   };
 
+  // Fill every possible slot before a deadline across [todayISO .. deadlineDate], escalating:
+  // 1) free slots respecting freeBufferMin & unavailable
+  // 2) overriding freeBufferMin (0 buffer)
+  // 3) splitting across days before deadline (if splittable)
+  // 4) compromising sleep up to 4 hours (sleep window + MAX_SLEEP_OVERRIDE_MIN)
+  const scheduleDeadlineTaskStrictly = (task) => {
+    const deadlineDate = task.deadlineMeta?.date || todayISO;
+    const candidateDates = task.deadlineMeta?.cadence
+      ? (task.deadlineMeta.dates || [deadlineDate])
+      : enumerateDatesInclusive(todayISO, deadlineDate, 120);
+
+    const filteredDates = targetDatesSet
+      ? candidateDates.filter(d => targetDatesSet.has(d))
+      : candidateDates;
+
+    if (!filteredDates.length) return;
+
+    const effMins = effectiveDeadlineMinutes(task);
+    const dur = task.estimatedMinutes;
+
+    // Relative anchor check on deadline / candidate dates
+    if (task.relativeAnchor && !task.deferredAfterOthers) {
+      for (const d of filteredDates) {
+        const anchorSlot = findAnchorSlotOnDate(d, task.relativeAnchor.targetTitle, task.relativeAnchor.relation);
+        if (!anchorSlot) continue;
+        const targetDate = anchorSlot.date || d;
+        const ceiling = (targetDate === deadlineDate && effMins != null)
+          ? Math.min(anchorSlot.start, effMins)
+          : anchorSlot.start;
+        if (task.relativeAnchor.relation === 'before') {
+          const found = findLatestSlotBefore(targetDate, 0, dur, ceiling);
+          if (found) {
+            pushSlot(task, targetDate, found.start, found.end, false, false);
+            return;
+          }
+        } else if (task.relativeAnchor.relation === 'after') {
+          const limit = (targetDate === deadlineDate && effMins != null) ? effMins : 24 * 60;
+          const found = findEarliestSlotInRange(targetDate, anchorSlot.end, dur, limit, false);
+          if (found) {
+            pushSlot(task, targetDate, found.start, found.end, false, false);
+            return;
+          }
+        }
+      }
+    }
+
+    const dayCeiling = d => (d === deadlineDate && effMins != null) ? effMins : 24 * 60;
+
+    // Pass A: activeSpan respecting freeBufferMin
+    for (const d of filteredDates) {
+      const ceil = Math.min(activeSpan[1] - freeBufferMin, dayCeiling(d));
+      const found = findEarliestSlotInRange(d, activeSpan[0], dur, ceil, false);
+      if (found) {
+        pushSlot(task, d, found.start, found.end, false, false);
+        return;
+      }
+    }
+
+    // Pass B: override freeBufferMin (0 buffer), still respecting unavailable
+    for (const d of filteredDates) {
+      const ceil = Math.min(activeSpan[1], dayCeiling(d));
+      const found = findEarliestSlotInRange(d, 0, dur, ceil, false);
+      if (found) {
+        pushSlot(task, d, found.start, found.end, false, false);
+        return;
+      }
+    }
+
+    // Pass C: compromise sleep up to 4 hours before deadline
+    for (const d of filteredDates) {
+      const sleepWin = getSleepWindowForDate(d);
+      const sleepCap = Math.min(24 * 60, sleepWin.start + MAX_SLEEP_OVERRIDE_MIN, dayCeiling(d));
+      const found = findEarliestSlotInRange(d, sleepWin.start, dur, sleepCap, false);
+      if (found) {
+        pushSlot(task, d, found.start, found.end, false, false);
+        return;
+      }
+    }
+
+    // Pass D: split across remaining days before deadline (if splittability !== 'no')
+    if (task.splittability !== 'no' && dur >= 20) {
+      let remaining = dur;
+      const chunks = [];
+      for (const d of filteredDates) {
+        if (remaining <= 0) break;
+        const ceil = Math.min(24 * 60, dayCeiling(d));
+        const floor = d === todayISO ? nowFloor : 0;
+        for (let probe = floor; probe + 15 <= ceil && remaining > 0; probe += 10) {
+          if (isUnavailableSlot(d, probe, probe + 10) || overlapsExisting(d, probe, probe + 10)) continue;
+          let endProbe = probe + 10;
+          const maxAdd = Math.min(remaining, ceil - probe);
+          while (endProbe - probe < maxAdd && !isUnavailableSlot(d, endProbe, endProbe + 10) && !overlapsExisting(d, endProbe, endProbe + 10)) {
+            endProbe += 10;
+          }
+          const chunkDur = Math.min(remaining, endProbe - probe);
+          if (chunkDur >= 15) {
+            chunks.push({ date: d, start: probe, end: probe + chunkDur });
+            remaining -= chunkDur;
+            probe = probe + chunkDur;
+          }
+        }
+      }
+      if (chunks.length && remaining <= dur * 0.5) {
+        chunks.forEach((c, idx) => {
+          pushSlot(task, c.date, c.start, c.end, remaining > 0, false, idx, `(${idx + 1}/${chunks.length})`);
+        });
+        return;
+      }
+    }
+
+    // Strictly do NOT place after the deadline date; record a missed-deadline marker on deadlineDate
+    slots.push({
+      taskId: task.id,
+      title: `${task.title} [NO FIT BEFORE ${task.deadline}]`,
+      date: deadlineDate,
+      startMin: 23 * 60,
+      endMin: 23 * 60 + 10,
+      start: '23:00',
+      end: '23:10',
+      deadline: task.deadline || 'None',
+      deadlineMeta: task.deadlineMeta || null,
+      deadlineMissed: true,
+      isBreak: false,
+      isRecurringAnchor: false
+    });
+  };
+
   const placeOnDate = (task, dateStr, forceAnchor = false, deferIfAnchorMissing = false) => {
     const repeatsPerDay = Math.max(1, Number(task.cadenceSlotsPerDay) || 1);
     if (repeatsPerDay > 1 && !forceAnchor) {
@@ -1824,9 +1998,6 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     if (placedTaskDates.has(`${task.id}::${dateStr}`)) return true;
     if (task.isRecurring && isRecurringDoneOnDate(task.title, dateStr)) return true;
 
-    const taskDeadlineDate = task.deadlineMeta?.date || (effectiveDeadlineMinutes(task) != null ? todayISO : null);
-    const deadlineCeiling = dateStr === taskDeadlineDate ? effectiveDeadlineMinutes(task) : null;
-    const hasDeadline = deadlineCeiling != null;
     const todayFloor = dateStr === todayISO ? nowFloor : 0;
 
     if (task.splittability === 'yes' && Array.isArray(task.preferredRanges) && task.preferredRanges.length > 1) {
@@ -1838,9 +2009,7 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
         ? Math.max(10, task.preferredEnd - task.preferredStart)
         : task.estimatedMinutes;
       const prefEnd = task.preferredStart + prefDur;
-      const withinDeadline = !hasDeadline || prefEnd <= deadlineCeiling;
       if (
-        withinDeadline &&
         !isUnavailableSlot(dateStr, task.preferredStart, prefEnd) &&
         !overlapsExisting(dateStr, task.preferredStart, prefEnd)
       ) {
@@ -1859,9 +2028,7 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
         const targetDate = anchorSlot.date || dateStr;
         if (task.relativeAnchor.relation === 'after') {
           let cursor = Math.max(anchorSlot.end, targetDate === todayISO ? nowFloor : 0);
-          const limit = hasDeadline && targetDate === dateStr
-            ? Math.min(activeSpan[1], deadlineCeiling)
-            : Math.max(activeSpan[1] - freeBufferMin, cursor + dur);
+          const limit = Math.max(activeSpan[1] - freeBufferMin, cursor + dur);
           while (
             cursor + dur <= limit &&
             (isUnavailableSlot(targetDate, cursor, cursor + dur) || overlapsExisting(targetDate, cursor, cursor + dur))
@@ -1874,37 +2041,13 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
             return true;
           }
         } else if (task.relativeAnchor.relation === 'before') {
-          const ceiling = hasDeadline && targetDate === dateStr
-            ? Math.min(anchorSlot.start, deadlineCeiling)
-            : anchorSlot.start;
-          const found = findLatestSlotBefore(targetDate, 0, dur, ceiling);
+          const found = findLatestSlotBefore(targetDate, 0, dur, anchorSlot.start);
           if (found) {
             pushSlot(task, targetDate, found.start, found.end, false, Boolean(task.isRecurring));
             return true;
           }
         }
       }
-    }
-
-    // Strict deadline check: only place if a real free slot fits BEFORE deadlineCeiling
-    if (hasDeadline && !task.deferredAfterOthers) {
-      const dur = task.estimatedMinutes;
-      const tiers = [
-        [Math.max(activeSpan[0], todayFloor), Math.min(activeSpan[1], deadlineCeiling)],
-        [todayFloor, deadlineCeiling]
-      ];
-
-      for (const [winStart, winEnd] of tiers) {
-        if (winEnd - winStart < dur) continue;
-        const found = findEarliestSlotBeforeDeadline(dateStr, winStart, dur, winEnd);
-        if (found) {
-          pushSlot(task, dateStr, found.start, found.end, false, Boolean(task.isRecurring));
-          return true;
-        }
-      }
-
-      // Do NOT force-push past the deadline when there is no free space
-      return false;
     }
 
     let cursor = Math.max(cursorsByDate.get(dateStr) ?? baseCursor, todayFloor);
@@ -1924,16 +2067,9 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
 
   const deferredRelatives = [];
 
-  // 2. Deadline tasks FIRST (so they get real space before deadlines; never force-pushed past deadline)
-  for (const t of deadlineTasks.slice().sort((a, b) => (effectiveDeadlineMinutes(a) ?? 9999) - (effectiveDeadlineMinutes(b) ?? 9999))) {
-    const datesToTry = Array.isArray(t.targetDates) && t.targetDates.length
-      ? t.targetDates
-      : [t.deadlineMeta?.date || todayISO];
-    for (const d of datesToTry) {
-      if (targetDatesSet && !targetDatesSet.has(d)) continue;
-      const ok = placeOnDate(t, d, false, Boolean(t.relativeAnchor));
-      if (!ok && t.relativeAnchor) deferredRelatives.push({ task: t, date: d });
-    }
+  // 2. Deadline tasks FIRST (strictly inside [todayISO .. deadlineDate])
+  for (const t of deadlineTasks.slice().sort((a, b) => (a.deadlineMeta?.date || '9999-99-99').localeCompare(b.deadlineMeta?.date || '9999-99-99'))) {
+    scheduleDeadlineTaskStrictly(t);
   }
 
   // 3. Keep existing non-deadline slots only if they don't block deadline tasks
@@ -1942,7 +2078,7 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     for (const s of existingSlotsToKeep) {
       if (s.isSleep || !s.taskId || !activePendingIds.has(s.taskId)) continue;
       const taskObj = pending.find(t => t.id === s.taskId);
-      if (taskObj?.isRecurring || taskObj?.relativeAnchor || (taskObj && hasDeadlineMins(taskObj))) continue;
+      if (taskObj?.isRecurring || taskObj?.relativeAnchor || (taskObj && hasDeadlineDateOrMins(taskObj))) continue;
       if (targetDatesSet && !targetDatesSet.has(s.date)) continue;
       const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
       const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
@@ -1952,7 +2088,7 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     }
   }
 
-  // 4. Floating recurring on every matching day across horizon
+  // 4. Floating recurring
   for (const t of floatingRecurring) {
     for (const d of horizonDates) {
       const dowKey = dayKeys[new Date(`${d}T00:00:00`).getDay()];
