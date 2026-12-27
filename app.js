@@ -1633,8 +1633,9 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
   const pending = state.tasks.filter(t => t.status === 'pending' && !state.clearedTaskIds.includes(t.id));
 
   const anchoredRecurring = pending.filter(t => t.isRecurring && typeof t.preferredStart === 'number');
-  const pinnedTasks = pending.filter(t => !(t.isRecurring && typeof t.preferredStart === 'number') && Array.isArray(t.targetDates) && t.targetDates.length > 0);
-  let floatingTasks = pending.filter(t => !(t.isRecurring && typeof t.preferredStart === 'number') && (!t.targetDates || t.targetDates.length === 0));
+  const floatingRecurring = pending.filter(t => t.isRecurring && typeof t.preferredStart !== 'number');
+  const pinnedTasks = pending.filter(t => !t.isRecurring && Array.isArray(t.targetDates) && t.targetDates.length > 0);
+  let floatingTasks = pending.filter(t => !t.isRecurring && (!t.targetDates || t.targetDates.length === 0));
 
   if (shuffleFloating) {
     floatingTasks = seededShuffle(floatingTasks, state.shuffleSeed || 1);
@@ -1687,16 +1688,17 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     });
   };
 
-  // Place anchoredRecurring FIRST so stale/locked floating slots never block them
+  // Place anchoredRecurring FIRST across the full horizon so stale/locked floating slots never block them
+  const horizonDates = targetDatesSet
+    ? Array.from(targetDatesSet)
+    : [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].map(d => localDateISO(d));
+
   for (const t of anchoredRecurring) {
-    const datesToPin = targetDatesSet
-      ? Array.from(targetDatesSet)
-      : [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].map(d => localDateISO(d));
     const prefDur = typeof t.preferredEnd === 'number'
       ? Math.max(10, t.preferredEnd - t.preferredStart)
       : t.estimatedMinutes;
 
-    for (const d of datesToPin) {
+    for (const d of horizonDates) {
       const dowKey = dayKeys[new Date(`${d}T00:00:00`).getDay()];
       const dayAllowed = !t.targetDays?.length || t.targetDays.includes(dowKey);
       if (!dayAllowed) continue;
@@ -1931,6 +1933,17 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
 
   const deferredRelatives = [];
 
+  // Place non-anchored recurring tasks on EVERY matching day across the horizon
+  for (const t of floatingRecurring) {
+    for (const d of horizonDates) {
+      const dowKey = dayKeys[new Date(`${d}T00:00:00`).getDay()];
+      const dayAllowed = !t.targetDays?.length || t.targetDays.includes(dowKey);
+      if (!dayAllowed) continue;
+      const ok = placeOnDate(t, d, false, Boolean(t.relativeAnchor));
+      if (!ok && t.relativeAnchor) deferredRelatives.push({ task: t, date: d });
+    }
+  }
+
   for (const t of pinnedTasks) {
     for (const d of t.targetDates) {
       if (targetDatesSet && !targetDatesSet.has(d)) continue;
@@ -1944,19 +1957,12 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     let placed = false;
     for (let attempt = 0; attempt < 30 && !placed; attempt++) {
       const dateStr = localDateISO(offset);
-      const dowKey = dayKeys[new Date(`${dateStr}T00:00:00`).getDay()];
-      const dayAllowed = !t.isRecurring || !t.targetDays?.length || t.targetDays.includes(dowKey);
-
-      if (dayAllowed) {
-        const ok = placeOnDate(t, dateStr, false, Boolean(t.relativeAnchor));
-        if (ok) {
-          placed = true;
-        } else if (t.relativeAnchor && attempt === 0) {
-          deferredRelatives.push({ task: t, date: dateStr });
-          placed = true;
-        } else {
-          offset += 1;
-        }
+      const ok = placeOnDate(t, dateStr, false, Boolean(t.relativeAnchor));
+      if (ok) {
+        placed = true;
+      } else if (t.relativeAnchor && attempt === 0) {
+        deferredRelatives.push({ task: t, date: dateStr });
+        placed = true;
       } else {
         offset += 1;
       }
