@@ -1009,19 +1009,21 @@ function runTaskCommand(text, isRecurring, feedId) {
     }
 
     if (norm === 'tasks' || norm === 'task') {
-      for (const t of state.tasks) {
+      // Only clear day-to-day (non-recurring) tasks; preserve recurring tasks & anchors
+      const removedDaily = state.tasks.filter(t => !t.isRecurring);
+      const removedIds = new Set(removedDaily.map(t => t.id));
+      for (const t of removedDaily) {
         if (!state.clearedTaskIds.includes(t.id)) state.clearedTaskIds.push(t.id);
       }
-      state.tasks = [];
-      state.schedule = [];
-      state.gcalSyncMap = {};
-      state.completedGCalSlots = [];
-      state.completedRecurringByDate = {};
+      state.tasks = state.tasks.filter(t => t.isRecurring);
+      state.schedule = state.schedule.filter(
+        s => s.isSleep || s.isRecurringAnchor || (s.taskId && !removedIds.has(s.taskId) && state.tasks.some(t => t.id === s.taskId && t.isRecurring))
+      );
       saveState(true);
+      deleteCloudTasksByIds(Array.from(removedIds));
+      generateSchedule({ preserveExisting: true });
       renderProfileHub();
-      renderScheduleLedger();
-      deleteAllCloudTasksAndSlots();
-      appendBubble(feedId, 'Cleared all tasks, schedule slots, and calendar sync mappings.', 'left');
+      appendBubble(feedId, 'Cleared all day-to-day tasks (recurring tasks kept).', 'left');
       return;
     }
 
@@ -1391,8 +1393,8 @@ function runTaskCommand(text, isRecurring, feedId) {
 
   const placedSlot = state.schedule.find(s => s.taskId === task.id);
   const note = placedSlot?.deadlineMissed
-    ? ` (WARNING: could not fit ${learnedEst}m before ${deadline})`
-    : '';
+    ? ` (WARNING: no free slot fit ${learnedEst}m before ${deadline})`
+    : (!placedSlot && deadline ? ` (WARNING: no free slot fit ${learnedEst}m before ${deadline})` : '');
   const verb = existingTask ? 'Updated' : 'Added';
   const slotNote = preferredRange
     ? `, slot: ${toHHMM(preferredRange.start)}–${toHHMM(preferredRange.end)}`
@@ -1632,10 +1634,13 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
   const dayKeys = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
   const pending = state.tasks.filter(t => t.status === 'pending' && !state.clearedTaskIds.includes(t.id));
 
+  const hasDeadlineMins = t => effectiveDeadlineMinutes(t) != null;
+
   const anchoredRecurring = pending.filter(t => t.isRecurring && typeof t.preferredStart === 'number');
   const floatingRecurring = pending.filter(t => t.isRecurring && typeof t.preferredStart !== 'number');
-  const pinnedTasks = pending.filter(t => !t.isRecurring && Array.isArray(t.targetDates) && t.targetDates.length > 0);
-  let floatingTasks = pending.filter(t => !t.isRecurring && (!t.targetDates || t.targetDates.length === 0));
+  const deadlineTasks = pending.filter(t => !t.isRecurring && hasDeadlineMins(t));
+  const pinnedTasks = pending.filter(t => !t.isRecurring && !hasDeadlineMins(t) && Array.isArray(t.targetDates) && t.targetDates.length > 0);
+  let floatingTasks = pending.filter(t => !t.isRecurring && !hasDeadlineMins(t) && (!t.targetDates || t.targetDates.length === 0));
 
   if (shuffleFloating) {
     floatingTasks = seededShuffle(floatingTasks, state.shuffleSeed || 1);
@@ -1688,11 +1693,11 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     });
   };
 
-  // Place anchoredRecurring FIRST across the full horizon so stale/locked floating slots never block them
   const horizonDates = targetDatesSet
     ? Array.from(targetDatesSet)
     : [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].map(d => localDateISO(d));
 
+  // 1. Anchored recurring first
   for (const t of anchoredRecurring) {
     const prefDur = typeof t.preferredEnd === 'number'
       ? Math.max(10, t.preferredEnd - t.preferredStart)
@@ -1707,21 +1712,6 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
 
       evictConflictsForAnchor(d, t.preferredStart, t.preferredStart + prefDur);
       pushSlot(t, d, t.preferredStart, t.preferredStart + prefDur, false, true);
-    }
-  }
-
-  if (Array.isArray(existingSlotsToKeep) && existingSlotsToKeep.length) {
-    const activePendingIds = new Set(pending.map(t => t.id));
-    for (const s of existingSlotsToKeep) {
-      if (s.isSleep || !s.taskId || !activePendingIds.has(s.taskId)) continue;
-      const taskObj = pending.find(t => t.id === s.taskId);
-      if (taskObj?.isRecurring || taskObj?.relativeAnchor) continue;
-      if (targetDatesSet && !targetDatesSet.has(s.date)) continue;
-      const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
-      const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
-      if (isUnavailableSlot(s.date, sStart, sEnd) || overlapsExisting(s.date, sStart, sEnd)) continue;
-      slots.push({ ...s, startMin: sStart, endMin: sEnd, isLocked: true });
-      placedTaskDates.add(`${s.taskId}::${s.date}`);
     }
   }
 
@@ -1834,8 +1824,8 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     if (placedTaskDates.has(`${task.id}::${dateStr}`)) return true;
     if (task.isRecurring && isRecurringDoneOnDate(task.title, dateStr)) return true;
 
-    const deadlineCeiling =
-      dateStr === task.deadlineMeta?.date ? effectiveDeadlineMinutes(task) : null;
+    const taskDeadlineDate = task.deadlineMeta?.date || (effectiveDeadlineMinutes(task) != null ? todayISO : null);
+    const deadlineCeiling = dateStr === taskDeadlineDate ? effectiveDeadlineMinutes(task) : null;
     const hasDeadline = deadlineCeiling != null;
     const todayFloor = dateStr === todayISO ? nowFloor : 0;
 
@@ -1869,7 +1859,9 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
         const targetDate = anchorSlot.date || dateStr;
         if (task.relativeAnchor.relation === 'after') {
           let cursor = Math.max(anchorSlot.end, targetDate === todayISO ? nowFloor : 0);
-          const limit = Math.max(activeSpan[1] - freeBufferMin, cursor + dur);
+          const limit = hasDeadline && targetDate === dateStr
+            ? Math.min(activeSpan[1], deadlineCeiling)
+            : Math.max(activeSpan[1] - freeBufferMin, cursor + dur);
           while (
             cursor + dur <= limit &&
             (isUnavailableSlot(targetDate, cursor, cursor + dur) || overlapsExisting(targetDate, cursor, cursor + dur))
@@ -1894,11 +1886,11 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       }
     }
 
+    // Strict deadline check: only place if a real free slot fits BEFORE deadlineCeiling
     if (hasDeadline && !task.deferredAfterOthers) {
       const dur = task.estimatedMinutes;
       const tiers = [
-        [Math.max(activeSpan[0], todayFloor), Math.min(activeSpan[1] - freeBufferMin, deadlineCeiling)],
-        [Math.max(todayFloor, 0), Math.min(activeSpan[1], deadlineCeiling)],
+        [Math.max(activeSpan[0], todayFloor), Math.min(activeSpan[1], deadlineCeiling)],
         [todayFloor, deadlineCeiling]
       ];
 
@@ -1911,9 +1903,8 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
         }
       }
 
-      const fallbackStart = Math.max(todayFloor, deadlineCeiling - dur);
-      pushSlot(task, dateStr, fallbackStart, Math.max(fallbackStart + dur, deadlineCeiling), true, Boolean(task.isRecurring));
-      return true;
+      // Do NOT force-push past the deadline when there is no free space
+      return false;
     }
 
     let cursor = Math.max(cursorsByDate.get(dateStr) ?? baseCursor, todayFloor);
@@ -1933,7 +1924,35 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
 
   const deferredRelatives = [];
 
-  // Place non-anchored recurring tasks on EVERY matching day across the horizon
+  // 2. Deadline tasks FIRST (so they get real space before deadlines; never force-pushed past deadline)
+  for (const t of deadlineTasks.slice().sort((a, b) => (effectiveDeadlineMinutes(a) ?? 9999) - (effectiveDeadlineMinutes(b) ?? 9999))) {
+    const datesToTry = Array.isArray(t.targetDates) && t.targetDates.length
+      ? t.targetDates
+      : [t.deadlineMeta?.date || todayISO];
+    for (const d of datesToTry) {
+      if (targetDatesSet && !targetDatesSet.has(d)) continue;
+      const ok = placeOnDate(t, d, false, Boolean(t.relativeAnchor));
+      if (!ok && t.relativeAnchor) deferredRelatives.push({ task: t, date: d });
+    }
+  }
+
+  // 3. Keep existing non-deadline slots only if they don't block deadline tasks
+  if (Array.isArray(existingSlotsToKeep) && existingSlotsToKeep.length) {
+    const activePendingIds = new Set(pending.map(t => t.id));
+    for (const s of existingSlotsToKeep) {
+      if (s.isSleep || !s.taskId || !activePendingIds.has(s.taskId)) continue;
+      const taskObj = pending.find(t => t.id === s.taskId);
+      if (taskObj?.isRecurring || taskObj?.relativeAnchor || (taskObj && hasDeadlineMins(taskObj))) continue;
+      if (targetDatesSet && !targetDatesSet.has(s.date)) continue;
+      const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
+      const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
+      if (isUnavailableSlot(s.date, sStart, sEnd) || overlapsExisting(s.date, sStart, sEnd)) continue;
+      slots.push({ ...s, startMin: sStart, endMin: sEnd, isLocked: true });
+      placedTaskDates.add(`${s.taskId}::${s.date}`);
+    }
+  }
+
+  // 4. Floating recurring on every matching day across horizon
   for (const t of floatingRecurring) {
     for (const d of horizonDates) {
       const dowKey = dayKeys[new Date(`${d}T00:00:00`).getDay()];
@@ -1944,6 +1963,7 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     }
   }
 
+  // 5. Other pinned tasks
   for (const t of pinnedTasks) {
     for (const d of t.targetDates) {
       if (targetDatesSet && !targetDatesSet.has(d)) continue;
@@ -1952,6 +1972,7 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     }
   }
 
+  // 6. Floating day-to-day tasks
   let offset = 0;
   for (const t of floatingTasks) {
     let placed = false;
