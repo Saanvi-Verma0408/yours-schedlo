@@ -9,7 +9,9 @@ const supabaseClient =
 
 const PUBLIC_PAGES = new Set(['home', 'manual', 'signin', 'signup', 'setup-1', 'setup-2']);
 const KEYWORD_PRESETS = {
-  email: 15, mail: 15, reply: 15, call: 20, meeting: 45,
+  email: 15, mail: 15, reply: 15, call: 20, meeting: 45, meet: 90,
+  phy: 45, chem: 45, bio: 45, histo: 60, eco: 30, pol: 30, geo: 30,
+  ger: 30, eng: 30, math: 60, it: 45,
   study: 60, read: 45, essay: 90, report: 90, lab: 90,
   code: 60, debug: 45, gym: 60, workout: 45, clean: 30, revise: 45, walk: 60
 };
@@ -56,7 +58,8 @@ let state = JSON.parse(localStorage.getItem('schedlo_v20')) || {
   learning: {},
   focusSites: [],
   gcalSyncMap: {},
-  completedGCalSlots: []
+  completedGCalSlots: [],
+  completedRecurringByDate: {}
 };
 
 if (!state.gcalSyncMap || typeof state.gcalSyncMap !== 'object') {
@@ -64,6 +67,9 @@ if (!state.gcalSyncMap || typeof state.gcalSyncMap !== 'object') {
 }
 if (!Array.isArray(state.completedGCalSlots)) {
   state.completedGCalSlots = [];
+}
+if (!state.completedRecurringByDate || typeof state.completedRecurringByDate !== 'object') {
+  state.completedRecurringByDate = {};
 }
 if (!state.profile.sleepOverridesByDay || typeof state.profile.sleepOverridesByDay !== 'object') {
   state.profile.sleepOverridesByDay = {};
@@ -74,6 +80,7 @@ let focusTimer = null;
 let siteElapsedSeconds = 0;
 let handlingAuthSession = false;
 let googleCalendarToken = null;
+let otherTasksCompletedSinceMiss = 0;
 
 function saveState() {
   localStorage.setItem('schedlo_v20', JSON.stringify(state));
@@ -207,6 +214,12 @@ function parseScheduleTokens(raw) {
       days.add(dayKeys[new Date(`${iso}T00:00:00`).getDay()]);
       continue;
     }
+    if (part === 'yesterday' || part === 'prev' || part === 'previous') {
+      const iso = localDateISO(-1);
+      dates.add(iso);
+      days.add(dayKeys[new Date(`${iso}T00:00:00`).getDay()]);
+      continue;
+    }
     if (part === 'tomorrow' || part === 'tmrw' || part === 'tmr') {
       const iso = localDateISO(1);
       dates.add(iso);
@@ -266,6 +279,23 @@ function parseDeadlineValue(raw) {
   if (!clean || clean === '–' || clean === '-') return null;
 
   const todayISO = localDateISO(0);
+  const mmddTime = clean.match(/^(\d{1,2})-(\d{1,2})[,\s]+(\d{1,2}):(\d{2})$/);
+  if (mmddTime) {
+    const mm = String(Number(mmddTime[1])).padStart(2, '0');
+    const dd = String(Number(mmddTime[2])).padStart(2, '0');
+    const hh = String(Number(mmddTime[3])).padStart(2, '0');
+    const minStr = mmddTime[4];
+    const now = new Date();
+    let year = now.getFullYear();
+    let iso = `${year}-${mm}-${dd}`;
+    if (iso < todayISO) {
+      year += 1;
+      iso = `${year}-${mm}-${dd}`;
+    }
+    const mins = Number(hh) * 60 + Number(minStr);
+    return { raw: `${mm}-${dd}, ${hh}:${minStr}`, date: iso, minutes: mins, timeText: `${hh}:${minStr}` };
+  }
+
   const timeOnly = clean.match(/^(\d{1,2}):(\d{2})$/);
   if (timeOnly) {
     const hh = String(Number(timeOnly[1])).padStart(2, '0');
@@ -462,8 +492,8 @@ function splitTaskById(taskId) {
   if (t.splittability === 'no' || t.estimatedMinutes < 30) return false;
 
   const half = Math.max(15, Math.round(t.estimatedMinutes / 2));
-  const partA = { ...t, id: crypto.randomUUID(), title: `${t.title} (Part 1)`, estimatedMinutes: half, skipCount: 0 };
-  const partB = { ...t, id: crypto.randomUUID(), title: `${t.title} (Part 2)`, estimatedMinutes: Math.max(15, t.estimatedMinutes - half), skipCount: 0 };
+  const partA = { ...t, id: crypto.randomUUID(), title: `${t.title} (Part 1)`, estimatedMinutes: half, skipCount: 0, deferredAfterOthers: false };
+  const partB = { ...t, id: crypto.randomUUID(), title: `${t.title} (Part 2)`, estimatedMinutes: Math.max(15, t.estimatedMinutes - half), skipCount: 0, deferredAfterOthers: false };
   state.tasks.splice(idx, 1, partA, partB);
   state.schedule = state.schedule.filter(s => s.taskId !== taskId);
   saveState();
@@ -483,6 +513,72 @@ function dropTaskById(taskId) {
   return true;
 }
 
+function archiveCompletedSlot(slot) {
+  const doneArchive = state.completedGCalSlots || (state.completedGCalSlots = []);
+  const key = slotSyncKey(slot);
+  const existingIdx = doneArchive.findIndex(item => slotSyncKey(item) === key);
+  const entry = { ...slot, status: 'done', completedAt: new Date().toISOString() };
+  if (existingIdx >= 0) doneArchive[existingIdx] = entry;
+  else doneArchive.push(entry);
+  if (state.gcalSyncMap?.[key]) {
+    delete state.gcalSyncMap[key].markedDone;
+  }
+}
+
+async function syncCompletedSlotsToGCalIfConnected() {
+  if (!googleCalendarToken) return;
+  const doneArchive = state.completedGCalSlots || [];
+  const syncMap = state.gcalSyncMap || {};
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  for (const dSlot of doneArchive) {
+    const key = slotSyncKey(dSlot);
+    const existing = syncMap[key];
+    if (!existing?.eventId || existing.markedDone) continue;
+    const doneBody = {
+      ...slotPayloadForGCal(dSlot, timeZone),
+      summary: /^✓\s/.test(dSlot.title) ? dSlot.title : `✓ ${dSlot.title}`,
+      description: `Status: Done${dSlot.deadline && dSlot.deadline !== 'None' ? ` | Deadline: ${dSlot.deadline}` : ''}`,
+      colorId: '2'
+    };
+    const patchRes = await fetch(
+      `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(existing.eventId)}`,
+      {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${googleCalendarToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(doneBody)
+      }
+    );
+    if (patchRes.ok) {
+      syncMap[key] = { ...existing, fingerprint: JSON.stringify(doneBody), markedDone: true };
+    }
+  }
+  saveState();
+}
+
+function isRecurringDoneOnDate(taskTitle, dateStr) {
+  const norm = (taskTitle || '').trim().toLowerCase();
+  const list = state.completedRecurringByDate?.[dateStr] || [];
+  return list.includes(norm);
+}
+
+function markRecurringDoneOnDate(taskTitle, dateStr) {
+  const norm = (taskTitle || '').trim().toLowerCase();
+  const map = state.completedRecurringByDate || (state.completedRecurringByDate = {});
+  if (!Array.isArray(map[dateStr])) map[dateStr] = [];
+  if (!map[dateStr].includes(norm)) map[dateStr].push(norm);
+}
+
+function isAnchorConflict(dateStr, startMin, endMin, excludeSlot = null) {
+  return state.schedule.some(s => {
+    if (s === excludeSlot || s.date !== dateStr) return false;
+    const isAnchor = Boolean(s.isSleep || s.isRecurringAnchor);
+    if (!isAnchor) return false;
+    const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
+    const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
+    return startMin < sEnd && endMin > sStart;
+  });
+}
+
 /* MISSED-SLOT WATCHER */
 function checkOverdueSlots() {
   const todayISO = localDateISO(0);
@@ -491,33 +587,53 @@ function checkOverdueSlots() {
   let nagTask = null;
 
   for (const slot of state.schedule) {
-    if (slot.isBreak || slot.date !== todayISO || slot.rolloverApplied) continue;
+    if (slot.isBreak || slot.isSleep || slot.date !== todayISO) continue;
     const task = state.tasks.find(t => t.id === slot.taskId && t.status === 'pending');
     if (!task) continue;
     if (task.deadlineMeta?.date === todayISO) continue;
 
+    const slotStart = typeof slot.startMin === 'number' ? slot.startMin : toMin(slot.start);
     const slotEnd = typeof slot.endMin === 'number' ? slot.endMin : toMin(slot.end);
-    if (nowMin > slotEnd) {
+    if (nowMin <= slotEnd) continue;
+
+    const nextEnd = slotEnd + 10;
+    const canExpand = !isAnchorConflict(todayISO, slotStart, nextEnd, slot) && nextEnd <= 24 * 60;
+
+    if (canExpand && !slot.rolloverApplied) {
+      slot.endMin = nextEnd;
+      slot.end = toHHMM(nextEnd);
       slot.rolloverApplied = true;
       task.skipCount = (task.skipCount || 0) + 1;
-      task.estimatedMinutes = Math.min(240, Math.round(task.estimatedMinutes * 1.25));
-      task.deferredAfterOthers = true;
+      task.estimatedMinutes = Math.min(240, task.estimatedMinutes + 10);
       changed = true;
-      if (task.skipCount >= 2) nagTask = task;
+    } else if (otherTasksCompletedSinceMiss > 0 || (task.skipCount || 0) >= 3 || !canExpand) {
+      task.deferredAfterOthers = true;
+      slot.rolloverApplied = true;
+      changed = true;
+    }
+
+    if ((task.skipCount || 0) >= 3) {
+      nagTask = task;
     }
   }
 
   if (changed) {
     saveState();
-    generateSchedule(new Set([todayISO]));
+    const datesToRebuild = new Set([todayISO]);
+    const hasDeferred = state.schedule.some(s => {
+      const t = state.tasks.find(tk => tk.id === s.taskId);
+      return t?.deferredAfterOthers;
+    });
+    generateSchedule(hasDeferred ? null : datesToRebuild);
     renderProfileHub();
     if (nagTask) {
       const canSplit = nagTask.splittability !== 'no' && nagTask.estimatedMinutes >= 30;
-      showBanner(
-        canSplit
-          ? `"${nagTask.title}" keeps getting skipped (${nagTask.skipCount}x). Type "Split- ${nagTask.title}" or "Drop- ${nagTask.title}".`
-          : `"${nagTask.title}" is non-splittable and keeps getting skipped (${nagTask.skipCount}x). Type "Drop- ${nagTask.title}".`
-      );
+      const promptMsg = canSplit
+        ? `"${nagTask.title}" has been missed ${nagTask.skipCount} times. Should we split or drop it? Reply "Split- ${nagTask.title}" or "Drop- ${nagTask.title}".`
+        : `"${nagTask.title}" (non-splittable) has been missed ${nagTask.skipCount} times. Reply "Drop- ${nagTask.title}" to drop it.`;
+      showBanner(promptMsg);
+      const dailyFeed = document.getElementById('dailyChatFeed');
+      if (dailyFeed) appendBubble('dailyChatFeed', promptMsg, 'left');
     }
   }
 }
@@ -525,6 +641,7 @@ function checkOverdueSlots() {
 /* CHAT ENGINES */
 function appendBubble(feedId, text, side) {
   const feed = document.getElementById(feedId);
+  if (!feed) return;
   const div = document.createElement('div');
   div.className = side === 'right' ? 'bubble-right' : 'bubble-left';
   div.textContent = text;
@@ -553,6 +670,7 @@ function runTaskCommand(text, isRecurring, feedId) {
     state.tasks = [];
     state.schedule = [];
     state.completedGCalSlots = [];
+    state.completedRecurringByDate = {};
     saveState();
     renderProfileHub();
     renderScheduleLedger();
@@ -589,27 +707,76 @@ function runTaskCommand(text, isRecurring, feedId) {
 
   const doneMatch = trimmed.match(/^done\s*-\s*(.+)$/i);
   if (doneMatch) {
-    const query = doneMatch[1].trim().toLowerCase();
+    const rawBody = doneMatch[1].trim();
+    const semiIdx = rawBody.indexOf(';');
+    const query = (semiIdx >= 0 ? rawBody.slice(0, semiIdx) : rawBody).trim().toLowerCase();
+    const qualifier = (semiIdx >= 0 ? rawBody.slice(semiIdx + 1) : '').trim().toLowerCase();
+
+    if (query === 'sleep') {
+      const targetDate =
+        qualifier === 'today' || qualifier === 'prev' || qualifier === 'previous' || qualifier === 'yesterday'
+          ? localDateISO(-1)
+          : (resolveDayTokensToDates(qualifier) ? Array.from(resolveDayTokensToDates(qualifier))[0] : localDateISO(-1));
+
+      const sleepSlots = state.schedule.filter(s => s.isSleep && (s.date === targetDate || s.date === localDateISO(0)));
+      const chosenSleep = sleepSlots.find(s => s.date === targetDate) || sleepSlots[0];
+      const archiveSlot = chosenSleep || {
+        taskId: null, title: 'Sleep', date: targetDate,
+        start: state.profile.sleepStart || '03:30',
+        end: state.profile.sleepEnd || '10:30',
+        startMin: toMin(state.profile.sleepStart || '03:30'),
+        endMin: toMin(state.profile.sleepEnd || '10:30'),
+        deadline: 'None', deadlineMeta: null, deadlineMissed: false,
+        isBreak: true, isSleep: true
+      };
+      archiveCompletedSlot(archiveSlot);
+      markRecurringDoneOnDate('sleep', targetDate);
+      state.schedule = state.schedule.filter(s => !(s.isSleep && s.date === targetDate));
+      saveState();
+      syncCompletedSlotsToGCalIfConnected();
+      renderProfileHub();
+      renderScheduleLedger();
+      pushAllToCloud();
+      appendBubble(feedId, `Marked previous Sleep (${targetDate}) as done and queued for Google Calendar update.`, 'left');
+      return;
+    }
+
+    const matchedRecurring = state.tasks.filter(t => t.isRecurring && t.status === 'pending' && t.title.toLowerCase().includes(query));
+    if (matchedRecurring.length) {
+      const targetDates = qualifier ? resolveDayTokensToDates(qualifier) : null;
+      const chosenDate = targetDates ? Array.from(targetDates)[0] : localDateISO(0);
+      const matchedIds = new Set(matchedRecurring.map(m => m.id));
+      const matchedSlots = state.schedule.filter(s => matchedIds.has(s.taskId) && (!targetDates || targetDates.has(s.date)));
+
+      for (const s of matchedSlots) archiveCompletedSlot(s);
+      for (const rTask of matchedRecurring) markRecurringDoneOnDate(rTask.title, chosenDate);
+
+      state.schedule = state.schedule.filter(s => !matchedSlots.includes(s));
+      saveState();
+      syncCompletedSlotsToGCalIfConnected();
+      renderProfileHub();
+      renderScheduleLedger();
+      pushAllToCloud();
+      appendBubble(
+        feedId,
+        `Marked recurring "${matchedRecurring.map(m => m.title).join(', ')}" as done for ${chosenDate} (synced with Google Calendar on update).`,
+        'left'
+      );
+      return;
+    }
+
     const matched = state.tasks.filter(t => t.status === 'pending' && t.title.toLowerCase().includes(query));
     const matchedIds = new Set(matched.map(m => m.id));
     const matchedSlots = state.schedule.filter(s => matchedIds.has(s.taskId));
-    const doneArchive = state.completedGCalSlots || (state.completedGCalSlots = []);
-
-    for (const s of matchedSlots) {
-      const key = slotSyncKey(s);
-      const existingIdx = doneArchive.findIndex(item => slotSyncKey(item) === key);
-      const entry = { ...s, status: 'done', completedAt: new Date().toISOString() };
-      if (existingIdx >= 0) doneArchive[existingIdx] = entry;
-      else doneArchive.push(entry);
-      if (state.gcalSyncMap?.[key]) {
-        delete state.gcalSyncMap[key].markedDone;
-      }
-    }
+    for (const s of matchedSlots) archiveCompletedSlot(s);
 
     const targetDates = new Set(matchedSlots.map(s => s.date));
     matched.forEach(t => { t.status = 'done'; t.deferredAfterOthers = false; });
     state.schedule = state.schedule.filter(s => !matchedIds.has(s.taskId));
+    otherTasksCompletedSinceMiss += matched.length;
+
     saveState();
+    syncCompletedSlotsToGCalIfConnected();
     generateSchedule(targetDates.size ? targetDates : new Set([localDateISO(0)]));
     renderProfileHub();
     appendBubble(
@@ -691,7 +858,7 @@ function runTaskCommand(text, isRecurring, feedId) {
   const looksLikeUnavailable =
     Boolean(range) &&
     (whenTokens.dates.size > 0 || whenTokens.days.size > 0) &&
-    !/\b(study|read|essay|report|lab|code|gym|email|revise|call|meeting|exemplar|phy|chem|bio|math|walk)\b/i.test(parts[0] || '');
+    !/\b(study|read|essay|report|lab|code|gym|email|revise|call|meeting|meet|exemplar|phy|chem|bio|histo|eco|pol|geo|ger|eng|math|it|walk)\b/i.test(parts[0] || '');
 
   if (looksLikeUnavailable) {
     state.profile.unavailable.push({
@@ -733,7 +900,10 @@ function runTaskCommand(text, isRecurring, feedId) {
     parseDurationMinutes(parts[2] || '') ||
     parseDurationMinutes(parts[1] || '') ||
     null;
-  const keyword = (title.toLowerCase().match(/\b(email|study|essay|report|lab|code|gym|revise|walk)\b/) || ['general'])[0];
+  const keywordMatch = title.toLowerCase().match(
+    /\b(email|mail|reply|call|meeting|meet|phy|chem|bio|histo|eco|pol|geo|ger|eng|math|it|study|read|essay|report|lab|code|debug|gym|workout|clean|revise|walk)\b/
+  );
+  const keyword = keywordMatch ? keywordMatch[0] : 'general';
   const ratio = state.learning[keyword]?.avgRatio || 1;
 
   let learnedEst;
@@ -887,6 +1057,7 @@ function appendAutoSleepSlots(slots, taskDatesSet) {
 
   const sortedDates = Array.from(taskDatesSet).sort();
   for (const dateStr of sortedDates) {
+    if (isRecurringDoneOnDate('sleep', dateStr)) continue;
     const daySlots = slots.filter(s => s.date === dateStr && !s.isSleep);
     if (!daySlots.length) continue;
 
@@ -1019,8 +1190,10 @@ function buildSlotsForDates(targetDatesSet) {
 
   const dayKeys = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
   const pending = state.tasks.filter(t => t.status === 'pending').sort((a, b) => scoreTask(b) - scoreTask(a));
-  const pinnedTasks = pending.filter(t => Array.isArray(t.targetDates) && t.targetDates.length > 0);
-  const floatingTasks = pending.filter(t => !t.targetDates || t.targetDates.length === 0);
+
+  const anchoredRecurring = pending.filter(t => t.isRecurring && typeof t.preferredStart === 'number');
+  const pinnedTasks = pending.filter(t => !(t.isRecurring && typeof t.preferredStart === 'number') && Array.isArray(t.targetDates) && t.targetDates.length > 0);
+  const floatingTasks = pending.filter(t => !(t.isRecurring && typeof t.preferredStart === 'number') && (!t.targetDates || t.targetDates.length === 0));
 
   const slots = [];
   const placedTaskDates = new Set();
@@ -1047,7 +1220,7 @@ function buildSlotsForDates(targetDatesSet) {
     return null;
   };
 
-  const pushSlot = (task, dateStr, startMin, endMin, deadlineMissed = false) => {
+  const pushSlot = (task, dateStr, startMin, endMin, deadlineMissed = false, isRecurringAnchor = false) => {
     const key = `${task.id}::${dateStr}`;
     if (placedTaskDates.has(key)) return;
     placedTaskDates.add(key);
@@ -1062,7 +1235,8 @@ function buildSlotsForDates(targetDatesSet) {
       deadline: task.deadline || 'None',
       deadlineMeta: task.deadlineMeta || null,
       deadlineMissed,
-      isBreak: false
+      isBreak: false,
+      isRecurringAnchor
     });
   };
 
@@ -1092,15 +1266,17 @@ function buildSlotsForDates(targetDatesSet) {
         deadline: task.deadline || 'None',
         deadlineMeta: task.deadlineMeta || null,
         deadlineMissed: false,
-        isBreak: false
+        isBreak: false,
+        isRecurringAnchor: Boolean(task.isRecurring)
       });
     });
     placedTaskDates.add(`${task.id}::${dateStr}`);
     return true;
   };
 
-  const placeOnDate = (task, dateStr) => {
+  const placeOnDate = (task, dateStr, forceAnchor = false) => {
     if (placedTaskDates.has(`${task.id}::${dateStr}`)) return true;
+    if (task.isRecurring && isRecurringDoneOnDate(task.title, dateStr)) return true;
 
     const deadlineCeiling =
       dateStr === task.deadlineMeta?.date ? effectiveDeadlineMinutes(task, activeSpan) : null;
@@ -1111,7 +1287,7 @@ function buildSlotsForDates(targetDatesSet) {
       return placeInExplicitRanges(task, dateStr, task.preferredRanges);
     }
 
-    if (!task.deferredAfterOthers && typeof task.preferredStart === 'number') {
+    if ((forceAnchor || !task.deferredAfterOthers) && typeof task.preferredStart === 'number') {
       const prefDur = typeof task.preferredEnd === 'number'
         ? Math.max(10, task.preferredEnd - task.preferredStart)
         : task.estimatedMinutes;
@@ -1122,9 +1298,10 @@ function buildSlotsForDates(targetDatesSet) {
         !isUnavailableSlot(dateStr, task.preferredStart, prefEnd) &&
         !overlapsExisting(dateStr, task.preferredStart, prefEnd)
       ) {
-        pushSlot(task, dateStr, task.preferredStart, prefEnd, false);
+        pushSlot(task, dateStr, task.preferredStart, prefEnd, false, Boolean(task.isRecurring));
         return true;
       }
+      if (forceAnchor) return false;
     }
 
     if (hasDeadline && !task.deferredAfterOthers) {
@@ -1140,13 +1317,13 @@ function buildSlotsForDates(targetDatesSet) {
         if (winEnd - winStart < dur) continue;
         const found = findLatestSlotBeforeDeadline(dateStr, winStart, dur, winEnd);
         if (found) {
-          pushSlot(task, dateStr, found.start, found.end, false);
+          pushSlot(task, dateStr, found.start, found.end, false, Boolean(task.isRecurring));
           return true;
         }
       }
 
       const fallbackStart = Math.max(todayFloor, deadlineCeiling - dur);
-      pushSlot(task, dateStr, fallbackStart, Math.max(fallbackStart + dur, deadlineCeiling), true);
+      pushSlot(task, dateStr, fallbackStart, Math.max(fallbackStart + dur, deadlineCeiling), true, Boolean(task.isRecurring));
       return true;
     }
 
@@ -1160,10 +1337,21 @@ function buildSlotsForDates(targetDatesSet) {
     }
     if (cursor + task.estimatedMinutes > activeSpan[1] - freeBufferMin) return false;
 
-    pushSlot(task, dateStr, cursor, cursor + task.estimatedMinutes, false);
+    pushSlot(task, dateStr, cursor, cursor + task.estimatedMinutes, false, Boolean(task.isRecurring));
     cursorsByDate.set(dateStr, cursor + task.estimatedMinutes + 10);
     return true;
   };
+
+  for (const t of anchoredRecurring) {
+    const datesToPin = targetDatesSet
+      ? Array.from(targetDatesSet)
+      : (t.targetDates?.length ? t.targetDates : [0, 1, 2, 3, 4, 5, 6].map(d => localDateISO(d)));
+    for (const d of datesToPin) {
+      const dowKey = dayKeys[new Date(`${d}T00:00:00`).getDay()];
+      const dayAllowed = !t.targetDays?.length || t.targetDays.includes(dowKey);
+      if (dayAllowed) placeOnDate(t, d, true);
+    }
+  }
 
   for (const t of pinnedTasks) {
     for (const d of t.targetDates) {
