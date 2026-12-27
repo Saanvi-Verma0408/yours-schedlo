@@ -158,6 +158,18 @@ function computeSleepBounds(sleepWindowLabel, sleepHoursRaw) {
   };
 }
 
+function getSleepWindowForDate(dateStr) {
+  const bounds = computeSleepBounds(state.profile.sleepWindow, state.profile.sleepHours);
+  const defaultDur = Math.max(60, Math.round(parseFloat(bounds.hours || '7') * 60));
+  const defaultStart = SLEEP_PERIOD_START[bounds.period] ?? (3 * 60 + 30);
+  const dayKeys = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+  const dowKey = dayKeys[new Date(`${dateStr}T00:00:00`).getDay()];
+  const ov = state.profile.sleepOverridesByDay?.[dowKey];
+  const dur = ov?.minutes ? Math.max(60, ov.minutes) : defaultDur;
+  const start = typeof ov?.start === 'number' ? ov.start % (24 * 60) : defaultStart % (24 * 60);
+  return { start, end: start + dur, duration: dur };
+}
+
 function getActiveDaySpan() {
   const bounds = computeSleepBounds(state.profile.sleepWindow, state.profile.sleepHours);
   const sleepStart = bounds.startMin % (24 * 60);
@@ -565,7 +577,7 @@ async function syncCompletedSlotsToGCalIfConnected() {
     const existing = syncMap[key];
     if (!existing?.eventId || existing.markedDone) continue;
     const doneBody = {
-      ...slotPayloadForGCal(dSlot, timeZone),
+      ...slotPayloadForGCal(dSlot, timeZone, key),
       summary: /^✓\s/.test(dSlot.title) ? dSlot.title : `✓ ${dSlot.title}`,
       description: `Status: Done${dSlot.deadline && dSlot.deadline !== 'None' ? ` | Deadline: ${dSlot.deadline}` : ''}`,
       colorId: '2'
@@ -1332,11 +1344,17 @@ function buildSlotsForDates(targetDatesSet) {
   const findAnchorSlotOnDate = (dateStr, targetTitle) => {
     const q = (targetTitle || '').trim().toLowerCase();
     if (!q) return null;
-    const matches = slots.filter(s => s.date === dateStr && !s.isSleep && (s.title || '').toLowerCase().includes(q));
-    if (!matches.length) return null;
-    const minStart = Math.min(...matches.map(s => (typeof s.startMin === 'number' ? s.startMin : toMin(s.start))));
-    const maxEnd = Math.max(...matches.map(s => (typeof s.endMin === 'number' ? s.endMin : toMin(s.end))));
-    return { start: minStart, end: maxEnd };
+    const matches = slots.filter(s => s.date === dateStr && (s.title || '').toLowerCase().includes(q));
+    if (matches.length) {
+      const minStart = Math.min(...matches.map(s => (typeof s.startMin === 'number' ? s.startMin : toMin(s.start))));
+      const maxEnd = Math.max(...matches.map(s => (typeof s.endMin === 'number' ? s.endMin : toMin(s.end))));
+      return { start: minStart, end: maxEnd };
+    }
+    if (q === 'sleep' && !isRecurringDoneOnDate('sleep', dateStr)) {
+      const win = getSleepWindowForDate(dateStr);
+      return { start: win.start, end: win.end };
+    }
+    return null;
   };
 
   const pushSlot = (task, dateStr, startMin, endMin, deadlineMissed = false, isRecurringAnchor = false) => {
@@ -1386,7 +1404,8 @@ function buildSlotsForDates(targetDatesSet) {
         deadlineMeta: task.deadlineMeta || null,
         deadlineMissed: false,
         isBreak: false,
-        isRecurringAnchor: Boolean(task.isRecurring)
+        isRecurringAnchor: Boolean(task.isRecurring),
+        segmentIndex: idx
       });
     });
     placedTaskDates.add(`${task.id}::${dateStr}`);
@@ -1431,20 +1450,21 @@ function buildSlotsForDates(targetDatesSet) {
         const dur = task.estimatedMinutes;
         if (task.relativeAnchor.relation === 'after') {
           let cursor = Math.max(anchorSlot.end, todayFloor);
+          const limit = Math.max(activeSpan[1] - freeBufferMin, cursor + dur);
           while (
-            cursor + dur <= activeSpan[1] - freeBufferMin &&
+            cursor + dur <= limit &&
             (isUnavailableSlot(dateStr, cursor, cursor + dur) || overlapsExisting(dateStr, cursor, cursor + dur))
           ) {
             cursor += 10;
           }
-          if (cursor + dur <= activeSpan[1] - freeBufferMin) {
+          if (cursor + dur <= limit) {
             pushSlot(task, dateStr, cursor, cursor + dur, false, Boolean(task.isRecurring));
             cursorsByDate.set(dateStr, Math.max(cursorsByDate.get(dateStr) ?? 0, cursor + dur + 10));
             return true;
           }
         } else if (task.relativeAnchor.relation === 'before') {
           const ceiling = hasDeadline ? Math.min(anchorSlot.start, deadlineCeiling) : anchorSlot.start;
-          const found = findLatestSlotBeforeDeadline(dateStr, Math.min(activeSpan[0], todayFloor), dur, ceiling);
+          const found = findLatestSlotBeforeDeadline(dateStr, 0, dur, ceiling);
           if (found) {
             pushSlot(task, dateStr, found.start, found.end, false, Boolean(task.isRecurring));
             return true;
@@ -1536,8 +1556,14 @@ function buildSlotsForDates(targetDatesSet) {
     }
   }
 
-  for (const item of deferredRelatives) {
-    placeOnDate(item.task, item.date, false, false);
+  for (let pass = 0; pass < 3 && deferredRelatives.length; pass++) {
+    const remaining = [];
+    for (const item of deferredRelatives) {
+      const ok = placeOnDate(item.task, item.date, false, pass < 2);
+      if (!ok) remaining.push(item);
+    }
+    deferredRelatives.length = 0;
+    deferredRelatives.push(...remaining);
   }
 
   const taskDates = new Set(slots.filter(s => !s.isSleep).map(s => s.date));
@@ -1680,27 +1706,77 @@ function slotSyncKey(slot) {
     const kind = /^sleep\s*\(cont\.\)/i.test(slot.title || '') ? 'sleep-cont' : 'sleep';
     return `${kind}::${slot.date}`;
   }
-  return `task::${slot.taskId || slot.title}::${slot.date}`;
+  const baseTitle = (slot.title || '').replace(/\s*\(\d+\/\d+\)\s*$/, '').trim().toLowerCase();
+  const seg = typeof slot.segmentIndex === 'number' ? `::seg${slot.segmentIndex}` : '';
+  const idPart = slot.taskId || baseTitle;
+  return `task::${idPart}::${slot.date}${seg}`;
 }
 
-function slotPayloadForGCal(slot, timeZone) {
+function slotTitleSyncKey(slot) {
+  if (slot.isSleep) return slotSyncKey(slot);
+  const baseTitle = (slot.title || '').replace(/\s*\(\d+\/\d+\)\s*$/, '').trim().toLowerCase();
+  const seg = typeof slot.segmentIndex === 'number' ? `::seg${slot.segmentIndex}` : '';
+  return `title::${baseTitle}::${slot.date}${seg}`;
+}
+
+function slotPayloadForGCal(slot, timeZone, syncKey = '') {
   const startISO = `${slot.date}T${slot.start}:00`;
   const endISO = slot.end === '24:00' ? `${slot.date}T23:59:00` : `${slot.date}T${slot.end}:00`;
   return {
     summary: slot.title,
     description: slot.deadline && slot.deadline !== 'None' ? `Deadline: ${slot.deadline}` : 'Synced by Yours Schedlo',
     start: { dateTime: startISO, timeZone },
-    end: { dateTime: endISO, timeZone }
+    end: { dateTime: endISO, timeZone },
+    extendedProperties: syncKey ? { private: { schedloKey: syncKey } } : undefined
   };
 }
 
+async function findExistingGCalEventByKey(token, syncKey) {
+  if (!syncKey) return null;
+  const q = encodeURIComponent(`schedloKey='${syncKey}'`);
+  const res = await fetch(
+    `https://www.googleapis.com/calendar/v3/calendars/primary/events?privateExtendedProperty=${q}&maxResults=1`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (!res.ok) return null;
+  const data = await res.json().catch(() => null);
+  const item = data?.items?.[0];
+  return item?.id ? item.id : null;
+}
+
 async function syncScheduleWithToken(token) {
-  const slots = state.schedule;
+  const rawSlots = state.schedule;
   const syncMap = state.gcalSyncMap || (state.gcalSyncMap = {});
   const doneArchive = state.completedGCalSlots || (state.completedGCalSlots = []);
   const activeKeys = new Set();
 
-  if (!slots.length && !doneArchive.length && !Object.keys(syncMap).length) {
+  // Deduplicate slots that share the same sync key so a single sync never POSTs twice
+  const dedupedSlots = [];
+  const seenInRun = new Set();
+  for (const s of rawSlots) {
+    const key = slotSyncKey(s);
+    if (seenInRun.has(key)) continue;
+    seenInRun.add(key);
+    dedupedSlots.push(s);
+  }
+
+  // Build a secondary lookup from normalized title+date -> existing eventId to catch edited/re-ID'd tasks
+  const titleIndex = new Map();
+  for (const [k, v] of Object.entries(syncMap)) {
+    if (!v?.eventId) continue;
+    const parts = k.split('::');
+    if (parts[0] === 'task' && parts.length >= 3) {
+      const datePart = parts[2];
+      const matchedSlot = dedupedSlots.find(s => slotSyncKey(s) === k);
+      if (matchedSlot) {
+        titleIndex.set(slotTitleSyncKey(matchedSlot), { key: k, eventId: v.eventId });
+      } else if (datePart) {
+        titleIndex.set(`prev::${datePart}::${v.eventId}`, { key: k, eventId: v.eventId });
+      }
+    }
+  }
+
+  if (!dedupedSlots.length && !doneArchive.length && !Object.keys(syncMap).length) {
     showBanner('No scheduled slots to sync with Google Calendar.');
     return;
   }
@@ -1712,13 +1788,29 @@ async function syncScheduleWithToken(token) {
   let lastError = '';
   let saw401 = false;
 
-  for (const s of slots) {
+  for (const s of dedupedSlots) {
     if (saw401) break;
     const key = slotSyncKey(s);
-    activeKeys.add(key);
-    const body = slotPayloadForGCal(s, timeZone);
+    const tKey = slotTitleSyncKey(s);
+    const body = slotPayloadForGCal(s, timeZone, key);
     const fingerprint = JSON.stringify(body);
-    const existing = syncMap[key];
+
+    let existing = syncMap[key];
+    if (!existing?.eventId && titleIndex.has(tKey)) {
+      const hit = titleIndex.get(tKey);
+      existing = syncMap[hit.key];
+      delete syncMap[hit.key];
+      syncMap[key] = existing;
+    }
+    if (!existing?.eventId) {
+      const remoteId = await findExistingGCalEventByKey(token, key);
+      if (remoteId) {
+        existing = { eventId: remoteId, fingerprint: '', markedDone: false };
+        syncMap[key] = existing;
+      }
+    }
+
+    activeKeys.add(key);
 
     if (existing?.eventId) {
       if (existing.fingerprint === fingerprint && !existing.markedDone) continue;
@@ -1747,6 +1839,10 @@ async function syncScheduleWithToken(token) {
         const errData = await patchRes.json().catch(() => ({}));
         lastError = errData?.error?.message || 'HTTP 401';
         break;
+      }
+      if (patchRes.status === 404 || patchRes.status === 410) {
+        delete syncMap[key];
+        existing = null;
       }
     }
 
@@ -1785,7 +1881,7 @@ async function syncScheduleWithToken(token) {
     if (existing.markedDone) continue;
 
     const doneBody = {
-      ...slotPayloadForGCal(dSlot, timeZone),
+      ...slotPayloadForGCal(dSlot, timeZone, key),
       summary: /^✓\s/.test(dSlot.title) ? dSlot.title : `✓ ${dSlot.title}`,
       description: `Status: Done${dSlot.deadline && dSlot.deadline !== 'None' ? ` | Deadline: ${dSlot.deadline}` : ''}`,
       colorId: '2'
