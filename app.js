@@ -677,6 +677,60 @@ function parseDurationMinutes(text) {
 
 function runTaskCommand(text, isRecurring, feedId) {
   const trimmed = text.trim();
+
+  const clearMatch = trimmed.match(/^clear\s*-\s*(.+)$/i);
+  if (clearMatch) {
+    const target = clearMatch[1].trim();
+    const norm = target.toLowerCase();
+
+    if (norm === 'recurring') {
+      const removedIds = new Set(state.tasks.filter(t => t.isRecurring).map(t => t.id));
+      state.tasks = state.tasks.filter(t => !t.isRecurring);
+      state.schedule = state.schedule.filter(s => !removedIds.has(s.taskId) && !s.isRecurringAnchor);
+      state.completedRecurringByDate = {};
+      saveState();
+      generateSchedule();
+      renderProfileHub();
+      appendBubble(feedId, 'Cleared all recurring tasks and regenerated schedule.', 'left');
+      return;
+    }
+
+    if (norm === 'unavail' || norm === 'unavailable') {
+      state.profile.unavailable = [];
+      saveState();
+      generateSchedule();
+      appendBubble(feedId, 'Cleared all unavailable time blocks and regenerated schedule.', 'left');
+      return;
+    }
+
+    if (norm === 'tasks' || norm === 'task') {
+      state.tasks = [];
+      state.schedule = [];
+      state.completedRecurringByDate = {};
+      saveState();
+      renderProfileHub();
+      renderScheduleLedger();
+      pushAllToCloud();
+      appendBubble(feedId, 'Cleared all tasks and schedule slots.', 'left');
+      return;
+    }
+
+    const matched = state.tasks.filter(t => t.title.toLowerCase().includes(norm));
+    if (!matched.length) {
+      appendBubble(feedId, `No task matched "${target}".`, 'left');
+      return;
+    }
+    const matchedIds = new Set(matched.map(t => t.id));
+    const affectedDates = new Set(state.schedule.filter(s => matchedIds.has(s.taskId)).map(s => s.date));
+    state.tasks = state.tasks.filter(t => !matchedIds.has(t.id));
+    state.schedule = state.schedule.filter(s => !matchedIds.has(s.taskId));
+    saveState();
+    generateSchedule(affectedDates.size ? affectedDates : null);
+    renderProfileHub();
+    appendBubble(feedId, `Cleared task(s): ${matched.map(t => t.title).join(', ')}.`, 'left');
+    return;
+  }
+
   if (/^clear[-_\s]?unavail(able)?$/i.test(trimmed)) {
     state.profile.unavailable = [];
     saveState();
@@ -1042,7 +1096,7 @@ function sendChat(channel) {
   }
   if (trailingRegen) {
     generateSchedule();
-    appendBubble(feedId, 'Regenerated schedule keeping your previous command in mind.', 'left');
+    appendBubble(cfg.feed, 'Regenerated schedule keeping your previous command in mind.', 'left');
   }
 }
 
@@ -1714,7 +1768,7 @@ async function syncScheduleWithToken(token) {
 function connectGoogleCalendar() {
   const slots = state.schedule;
   const syncMap = state.gcalSyncMap || (state.gcalSyncMap = {});
-  const doneArchive = state.completedGCalSlots || (state.completedGCalSlots = {});
+  const doneArchive = state.completedGCalSlots || (state.completedGCalSlots = []);
 
   if (!slots.length && !doneArchive.length && !Object.keys(syncMap).length) {
     showBanner('No scheduled slots to sync with Google Calendar.');
