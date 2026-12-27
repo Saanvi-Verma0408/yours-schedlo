@@ -62,6 +62,7 @@ let state = JSON.parse(localStorage.getItem('schedlo_v20')) || {
   completedRecurringByDate: {},
   clearedTaskIds: [],
   clearedRecurringKeys: [],
+  pinnedStartByTaskDate: {},
   shuffleSeed: 1,
   lastLocalMutationAt: 0
 };
@@ -71,6 +72,7 @@ if (!Array.isArray(state.completedGCalSlots)) state.completedGCalSlots = [];
 if (!state.completedRecurringByDate || typeof state.completedRecurringByDate !== 'object') state.completedRecurringByDate = {};
 if (!Array.isArray(state.clearedTaskIds)) state.clearedTaskIds = [];
 if (!Array.isArray(state.clearedRecurringKeys)) state.clearedRecurringKeys = [];
+if (!state.pinnedStartByTaskDate || typeof state.pinnedStartByTaskDate !== 'object') state.pinnedStartByTaskDate = {};
 if (typeof state.shuffleSeed !== 'number') state.shuffleSeed = 1;
 if (!state.profile.sleepOverridesByDay || typeof state.profile.sleepOverridesByDay !== 'object') {
   state.profile.sleepOverridesByDay = {};
@@ -869,6 +871,40 @@ function parseDurationMinutes(text) {
   return /h/i.test(m[2]) ? val * 60 : val;
 }
 
+function parsePinnedPrefix(raw) {
+  const m = raw.match(/^(rn|now|\d{1,2}:\d{2}|\d{1,2}-\d{1,2}(?:-\d{2,4})?(?:,\s*\d{1,2}:\d{2})?)\s*-\s*(.+)$/i);
+  if (!m) return null;
+  const prefix = m[1].trim().toLowerCase();
+  const query = m[2].trim();
+  if (!query) return null;
+
+  const todayISO = localDateISO(0);
+  if (prefix === 'rn' || prefix === 'now') {
+    return { date: todayISO, startMin: next10MinFloor(nowMinutesOfDay()), query, label: 'now' };
+  }
+
+  const timeOnly = prefix.match(/^(\d{1,2}):(\d{2})$/);
+  if (timeOnly) {
+    const startMin = Number(timeOnly[1]) * 60 + Number(timeOnly[2]);
+    return { date: todayISO, startMin, query, label: `${todayISO} ${toHHMM(startMin)}` };
+  }
+
+  const dateAndTime = prefix.match(/^(\d{1,2}-\d{1,2}(?:-\d{2,4})?),\s*(\d{1,2}):(\d{2})$/);
+  if (dateAndTime) {
+    const parsedDate = Array.from(parseScheduleTokens(dateAndTime[1]).dates)[0] || todayISO;
+    const startMin = Number(dateAndTime[2]) * 60 + Number(dateAndTime[3]);
+    return { date: parsedDate, startMin, query, label: `${parsedDate} ${toHHMM(startMin)}` };
+  }
+
+  const dateOnly = prefix.match(/^(\d{1,2}-\d{1,2}(?:-\d{2,4})?)$/);
+  if (dateOnly) {
+    const parsedDate = Array.from(parseScheduleTokens(dateOnly[1]).dates)[0] || todayISO;
+    return { date: parsedDate, startMin: null, query, label: parsedDate };
+  }
+
+  return null;
+}
+
 function handleIncompleteCommand(rawBody, feedId) {
   const parts = rawBody.split(';').map(s => s.trim()).filter(Boolean);
   const query = (parts[0] || '').toLowerCase();
@@ -996,6 +1032,51 @@ function handleIncompleteCommand(rawBody, feedId) {
 function runTaskCommand(text, isRecurring, feedId) {
   const trimmed = text.trim();
 
+  // rn- task | 18:30- task | 01-05- task | 01-05, 18:30- task
+  const pinned = parsePinnedPrefix(trimmed);
+  if (pinned) {
+    const q = pinned.query.toLowerCase();
+    const task = state.tasks.find(t => t.status === 'pending' && t.title.toLowerCase().includes(q));
+    if (!task) {
+      appendBubble(feedId, `No pending task matched "${pinned.query}".`, 'left');
+      return;
+    }
+
+    const dur = Math.max(10, task.estimatedMinutes || 30);
+    const affectedDates = new Set([pinned.date]);
+    state.schedule.filter(s => s.taskId === task.id).forEach(s => affectedDates.add(s.date));
+    state.schedule = state.schedule.filter(s => s.taskId !== task.id);
+
+    // Clear old pins for this task, then lock the requested date (and optional start time)
+    for (const k of Object.keys(state.pinnedStartByTaskDate)) {
+      if (k.startsWith(`${task.id}::`)) delete state.pinnedStartByTaskDate[k];
+    }
+
+    const chosenStart = typeof pinned.startMin === 'number'
+      ? Math.min(24 * 60 - dur, pinned.startMin)
+      : getActiveDaySpan()[0];
+
+    state.pinnedStartByTaskDate[`${task.id}::${pinned.date}`] = {
+      startMin: chosenStart,
+      endMin: chosenStart + dur
+    };
+    task.targetDates = [pinned.date];
+
+    // Evict conflicting non-sleep/non-anchor slots at that exact window so the task actually moves there
+    state.schedule = state.schedule.filter(s => {
+      if (s.date !== pinned.date || s.isSleep || s.isRecurringAnchor) return true;
+      const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
+      const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
+      return !(chosenStart < sEnd && (chosenStart + dur) > sStart);
+    });
+
+    saveState(true);
+    generateSchedule({ targetDatesSet: affectedDates, preserveExisting: true });
+    renderProfileHub();
+    appendBubble(feedId, `Moved "${task.title}" to ${pinned.date} ${toHHMM(chosenStart)}–${toHHMM(chosenStart + dur)}.`, 'left');
+    return;
+  }
+
   const incompMatch = trimmed.match(/^incomp\s*-\s*(.+)$/i);
   if (incompMatch) {
     handleIncompleteCommand(incompMatch[1].trim(), feedId);
@@ -1088,6 +1169,7 @@ function runTaskCommand(text, isRecurring, feedId) {
     state.gcalSyncMap = {};
     state.completedGCalSlots = [];
     state.completedRecurringByDate = {};
+    state.pinnedStartByTaskDate = {};
     saveState(true);
     renderProfileHub();
     renderScheduleLedger();
@@ -1096,13 +1178,59 @@ function runTaskCommand(text, isRecurring, feedId) {
     return;
   }
 
+  // regenerate- task1, task2, ... (or regenerate- day / regenerate)
   const regenMatch = trimmed.match(/^regenerate(?:\s*-\s*(.+))?$/i);
   if (regenMatch) {
     const rawArg = (regenMatch[1] || '').trim();
-    const dayDates = rawArg ? resolveDayTokensToDates(rawArg) : null;
     state.shuffleSeed = (state.shuffleSeed || 1) + 1;
-    generateSchedule({ targetDatesSet: dayDates, preserveExisting: false, shuffleFloating: true });
-    appendBubble(feedId, `Regenerated and shuffled non-recurring tasks for ${rawArg || 'all days'}.`, 'left');
+
+    if (!rawArg) {
+      state.pinnedStartByTaskDate = {};
+      generateSchedule({ preserveExisting: false, shuffleFloating: true });
+      appendBubble(feedId, 'Regenerated and shuffled non-recurring tasks for all days.', 'left');
+      return;
+    }
+
+    const dayDates = resolveDayTokensToDates(rawArg);
+    if (dayDates && !rawArg.includes(',')) {
+      generateSchedule({ targetDatesSet: dayDates, preserveExisting: false, shuffleFloating: true });
+      appendBubble(feedId, `Regenerated and shuffled non-recurring tasks for ${rawArg}.`, 'left');
+      return;
+    }
+
+    const queries = rawArg.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+    const matchedTasks = state.tasks.filter(t =>
+      t.status === 'pending' && queries.some(q => t.title.toLowerCase().includes(q))
+    );
+
+    if (!matchedTasks.length) {
+      appendBubble(feedId, `No pending tasks matched "${rawArg}".`, 'left');
+      return;
+    }
+
+    const matchedIds = new Set(matchedTasks.map(t => t.id));
+    const affectedDates = new Set(state.schedule.filter(s => matchedIds.has(s.taskId)).map(s => s.date));
+    affectedDates.add(localDateISO(0));
+
+    for (const t of matchedTasks) {
+      t.deferredAfterOthers = false;
+      for (const k of Object.keys(state.pinnedStartByTaskDate)) {
+        if (k.startsWith(`${t.id}::`)) delete state.pinnedStartByTaskDate[k];
+      }
+    }
+
+    state.schedule = state.schedule.filter(s => !matchedIds.has(s.taskId));
+    generateSchedule({
+      targetDatesSet: affectedDates,
+      preserveExisting: true,
+      shuffleFloating: true,
+      reshuffleTaskIds: matchedIds
+    });
+    appendBubble(
+      feedId,
+      `Shuffled and moved ${matchedTasks.map(t => t.title).join(', ')} to new slots.`,
+      'left'
+    );
     return;
   }
 
@@ -1328,7 +1456,6 @@ function runTaskCommand(text, isRecurring, feedId) {
     ? parseSplittability(lastPart)
     : parseSplittability(parts[4]);
 
-  // Fix: detect deadline in parts[2] (e.g. "chem ch3 ex; 45m; 01-03; maybe") as well as parts[3+]
   let rawDeadlinePart = null;
   const endIdx = hasExplicitSplitAtEnd ? parts.length - 1 : parts.length;
   if (parts.length >= 4 && !(parts.length === 4 && hasExplicitSplitAtEnd)) {
@@ -1486,6 +1613,7 @@ function sendChat(channel) {
   }
   if (trailingRegen) {
     state.shuffleSeed = (state.shuffleSeed || 1) + 1;
+    state.pinnedStartByTaskDate = {};
     generateSchedule({ preserveExisting: false, shuffleFloating: true });
     appendBubble(feedId, 'Regenerated and shuffled non-recurring tasks.', 'left');
   }
@@ -1592,7 +1720,6 @@ function appendAutoSleepSlots(slots, taskDatesSet) {
           break;
         }
       }
-      // If still blocked, compromise sleep up to 4 hours (min 3h sleep)
       if (!shifted) {
         const minSleepDur = Math.max(180, sleepDur - MAX_SLEEP_OVERRIDE_MIN);
         for (let d = sleepDur - 10; d >= minSleepDur; d -= 10) {
@@ -1653,7 +1780,7 @@ function seededShuffle(list, seed) {
 }
 
 /* SCHEDULER & LEDGERS */
-function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFloating = false) {
+function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFloating = false, reshuffleTaskIds = null) {
   const todayISO = localDateISO(0);
   const nowFloor = next10MinFloor(nowMinutesOfDay());
   const isNightPeak = (state.profile.productiveTime || '').toLowerCase().includes('night');
@@ -1761,6 +1888,19 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     }
   }
 
+  // 1b. Explicit user-pinned slots (rn-, <time>-, <date>-, <date, time>-)
+  for (const t of pending) {
+    const dur = Math.max(10, t.estimatedMinutes || 30);
+    for (const d of horizonDates) {
+      const pin = state.pinnedStartByTaskDate?.[`${t.id}::${d}`];
+      if (!pin || typeof pin.startMin !== 'number') continue;
+      const startMin = pin.startMin;
+      const endMin = Math.min(24 * 60, startMin + dur);
+      evictConflictsForAnchor(d, startMin, endMin);
+      pushSlot(t, d, startMin, endMin, false, Boolean(t.isRecurring));
+    }
+  }
+
   const findEarliestSlotInRange = (dateStr, searchStart, dur, ceiling, allowUnavailable = false) => {
     const floor = dateStr === todayISO ? Math.max(searchStart, nowFloor) : searchStart;
     let probe = floor;
@@ -1843,11 +1983,6 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     return true;
   };
 
-  // Fill every possible slot before a deadline across [todayISO .. deadlineDate], escalating:
-  // 1) free slots respecting freeBufferMin & unavailable
-  // 2) overriding freeBufferMin (0 buffer)
-  // 3) splitting across days before deadline (if splittable)
-  // 4) compromising sleep up to 4 hours (sleep window + MAX_SLEEP_OVERRIDE_MIN)
   const scheduleDeadlineTaskStrictly = (task) => {
     const deadlineDate = task.deadlineMeta?.date || todayISO;
     const candidateDates = task.deadlineMeta?.cadence
@@ -1863,7 +1998,6 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     const effMins = effectiveDeadlineMinutes(task);
     const dur = task.estimatedMinutes;
 
-    // Relative anchor check on deadline / candidate dates
     if (task.relativeAnchor && !task.deferredAfterOthers) {
       for (const d of filteredDates) {
         const anchorSlot = findAnchorSlotOnDate(d, task.relativeAnchor.targetTitle, task.relativeAnchor.relation);
@@ -1891,17 +2025,22 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
 
     const dayCeiling = d => (d === deadlineDate && effMins != null) ? effMins : 24 * 60;
 
-    // Pass A: activeSpan respecting freeBufferMin
+    // If explicitly targeted by regenerate- taskName, jump start cursor using shuffleSeed
+    const jumpOffset = (reshuffleTaskIds && reshuffleTaskIds.has(task.id))
+      ? ((state.shuffleSeed || 1) * 70) % 480
+      : 0;
+
     for (const d of filteredDates) {
       const ceil = Math.min(activeSpan[1] - freeBufferMin, dayCeiling(d));
-      const found = findEarliestSlotInRange(d, activeSpan[0], dur, ceil, false);
+      const startFrom = activeSpan[0] + jumpOffset;
+      const found = findEarliestSlotInRange(d, startFrom, dur, ceil, false)
+        || findEarliestSlotInRange(d, activeSpan[0], dur, ceil, false);
       if (found) {
         pushSlot(task, d, found.start, found.end, false, false);
         return;
       }
     }
 
-    // Pass B: override freeBufferMin (0 buffer), still respecting unavailable
     for (const d of filteredDates) {
       const ceil = Math.min(activeSpan[1], dayCeiling(d));
       const found = findEarliestSlotInRange(d, 0, dur, ceil, false);
@@ -1911,7 +2050,6 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       }
     }
 
-    // Pass C: compromise sleep up to 4 hours before deadline
     for (const d of filteredDates) {
       const sleepWin = getSleepWindowForDate(d);
       const sleepCap = Math.min(24 * 60, sleepWin.start + MAX_SLEEP_OVERRIDE_MIN, dayCeiling(d));
@@ -1922,7 +2060,6 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       }
     }
 
-    // Pass D: split across remaining days before deadline (if splittability !== 'no')
     if (task.splittability !== 'no' && dur >= 20) {
       let remaining = dur;
       const chunks = [];
@@ -1953,7 +2090,6 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       }
     }
 
-    // Strictly do NOT place after the deadline date; record a missed-deadline marker on deadlineDate
     slots.push({
       taskId: task.id,
       title: `${task.title} [NO FIT BEFORE ${task.deadline}]`,
@@ -2050,7 +2186,10 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       }
     }
 
-    let cursor = Math.max(cursorsByDate.get(dateStr) ?? baseCursor, todayFloor);
+    const jumpOffset = (reshuffleTaskIds && reshuffleTaskIds.has(task.id))
+      ? ((state.shuffleSeed || 1) * 80) % 480
+      : 0;
+    let cursor = Math.max((cursorsByDate.get(dateStr) ?? baseCursor) + jumpOffset, todayFloor);
     while (
       cursor + task.estimatedMinutes <= activeSpan[1] - freeBufferMin &&
       (isUnavailableSlot(dateStr, cursor, cursor + task.estimatedMinutes) ||
@@ -2058,7 +2197,17 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     ) {
       cursor += 10;
     }
-    if (cursor + task.estimatedMinutes > activeSpan[1] - freeBufferMin) return false;
+    if (cursor + task.estimatedMinutes > activeSpan[1] - freeBufferMin) {
+      cursor = Math.max(cursorsByDate.get(dateStr) ?? baseCursor, todayFloor);
+      while (
+        cursor + task.estimatedMinutes <= activeSpan[1] - freeBufferMin &&
+        (isUnavailableSlot(dateStr, cursor, cursor + task.estimatedMinutes) ||
+          overlapsExisting(dateStr, cursor, cursor + task.estimatedMinutes))
+      ) {
+        cursor += 10;
+      }
+      if (cursor + task.estimatedMinutes > activeSpan[1] - freeBufferMin) return false;
+    }
 
     pushSlot(task, dateStr, cursor, cursor + task.estimatedMinutes, false, Boolean(task.isRecurring));
     cursorsByDate.set(dateStr, cursor + task.estimatedMinutes + 10);
@@ -2072,11 +2221,12 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     scheduleDeadlineTaskStrictly(t);
   }
 
-  // 3. Keep existing non-deadline slots only if they don't block deadline tasks
+  // 3. Keep existing non-deadline slots only if they don't block deadline tasks or reshuffled tasks
   if (Array.isArray(existingSlotsToKeep) && existingSlotsToKeep.length) {
     const activePendingIds = new Set(pending.map(t => t.id));
     for (const s of existingSlotsToKeep) {
       if (s.isSleep || !s.taskId || !activePendingIds.has(s.taskId)) continue;
+      if (reshuffleTaskIds && reshuffleTaskIds.has(s.taskId)) continue;
       const taskObj = pending.find(t => t.id === s.taskId);
       if (taskObj?.isRecurring || taskObj?.relativeAnchor || (taskObj && hasDeadlineDateOrMins(taskObj))) continue;
       if (targetDatesSet && !targetDatesSet.has(s.date)) continue;
@@ -2147,12 +2297,13 @@ function generateSchedule(opts = {}) {
   const targetDatesSet = opts.targetDatesSet || null;
   const preserveExisting = Boolean(opts.preserveExisting);
   const shuffleFloating = Boolean(opts.shuffleFloating);
+  const reshuffleTaskIds = opts.reshuffleTaskIds || null;
 
   if (!targetDatesSet) {
-    state.schedule = buildSlotsForDates(null, preserveExisting ? state.schedule : [], shuffleFloating);
+    state.schedule = buildSlotsForDates(null, preserveExisting ? state.schedule : [], shuffleFloating, reshuffleTaskIds);
   } else {
     const kept = state.schedule.filter(s => !targetDatesSet.has(s.date));
-    const rebuilt = buildSlotsForDates(targetDatesSet, preserveExisting ? state.schedule : [], shuffleFloating);
+    const rebuilt = buildSlotsForDates(targetDatesSet, preserveExisting ? state.schedule : [], shuffleFloating, reshuffleTaskIds);
     state.schedule = [...kept, ...rebuilt].sort((a, b) =>
       a.date === b.date ? (a.startMin ?? toMin(a.start)) - (b.startMin ?? toMin(b.start)) : a.date.localeCompare(b.date)
     );
