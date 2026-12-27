@@ -205,6 +205,7 @@ function parseScheduleTokens(raw) {
 
   const dayKeys = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
   const today = new Date();
+  const todayISO = localDateISO(0);
   const parts = cleaned.split(',').map(p => p.trim()).filter(Boolean);
 
   for (const part of parts) {
@@ -222,6 +223,20 @@ function parseScheduleTokens(raw) {
     }
     if (part === 'tomorrow' || part === 'tmrw' || part === 'tmr') {
       const iso = localDateISO(1);
+      dates.add(iso);
+      days.add(dayKeys[new Date(`${iso}T00:00:00`).getDay()]);
+      continue;
+    }
+    if (/^\d{1,2}-\d{1,2}$/.test(part)) {
+      const [mRaw, dRaw] = part.split('-');
+      const mm = String(Number(mRaw)).padStart(2, '0');
+      const dd = String(Number(dRaw)).padStart(2, '0');
+      let year = today.getFullYear();
+      let iso = `${year}-${mm}-${dd}`;
+      if (iso < todayISO) {
+        year += 1;
+        iso = `${year}-${mm}-${dd}`;
+      }
       dates.add(iso);
       days.add(dayKeys[new Date(`${iso}T00:00:00`).getDay()]);
       continue;
@@ -713,31 +728,36 @@ function runTaskCommand(text, isRecurring, feedId) {
     const qualifier = (semiIdx >= 0 ? rawBody.slice(semiIdx + 1) : '').trim().toLowerCase();
 
     if (query === 'sleep') {
-      const targetDate =
-        qualifier === 'today' || qualifier === 'prev' || qualifier === 'previous' || qualifier === 'yesterday'
-          ? localDateISO(-1)
-          : (resolveDayTokensToDates(qualifier) ? Array.from(resolveDayTokensToDates(qualifier))[0] : localDateISO(-1));
+      const parsedQual = qualifier ? parseScheduleTokens(qualifier) : null;
+      const explicitDates = parsedQual?.dates?.size ? Array.from(parsedQual.dates) : [];
+      const targetDates =
+        !qualifier || qualifier === 'today' || qualifier === 'prev' || qualifier === 'previous' || qualifier === 'yesterday'
+          ? [localDateISO(-1)]
+          : (explicitDates.length ? explicitDates : [localDateISO(0)]);
 
-      const sleepSlots = state.schedule.filter(s => s.isSleep && (s.date === targetDate || s.date === localDateISO(0)));
-      const chosenSleep = sleepSlots.find(s => s.date === targetDate) || sleepSlots[0];
-      const archiveSlot = chosenSleep || {
-        taskId: null, title: 'Sleep', date: targetDate,
-        start: state.profile.sleepStart || '03:30',
-        end: state.profile.sleepEnd || '10:30',
-        startMin: toMin(state.profile.sleepStart || '03:30'),
-        endMin: toMin(state.profile.sleepEnd || '10:30'),
-        deadline: 'None', deadlineMeta: null, deadlineMissed: false,
-        isBreak: true, isSleep: true
-      };
-      archiveCompletedSlot(archiveSlot);
-      markRecurringDoneOnDate('sleep', targetDate);
-      state.schedule = state.schedule.filter(s => !(s.isSleep && s.date === targetDate));
+      for (const targetDate of targetDates) {
+        const sleepSlots = state.schedule.filter(s => s.isSleep && s.date === targetDate);
+        const chosenSleep = sleepSlots[0];
+        const archiveSlot = chosenSleep || {
+          taskId: null, title: 'Sleep', date: targetDate,
+          start: state.profile.sleepStart || '03:30',
+          end: state.profile.sleepEnd || '10:30',
+          startMin: toMin(state.profile.sleepStart || '03:30'),
+          endMin: toMin(state.profile.sleepEnd || '10:30'),
+          deadline: 'None', deadlineMeta: null, deadlineMissed: false,
+          isBreak: true, isSleep: true
+        };
+        archiveCompletedSlot(archiveSlot);
+        markRecurringDoneOnDate('sleep', targetDate);
+        state.schedule = state.schedule.filter(s => !(s.isSleep && s.date === targetDate));
+      }
+
       saveState();
       syncCompletedSlotsToGCalIfConnected();
       renderProfileHub();
       renderScheduleLedger();
       pushAllToCloud();
-      appendBubble(feedId, `Marked previous Sleep (${targetDate}) as done and queued for Google Calendar update.`, 'left');
+      appendBubble(feedId, `Marked Sleep (${targetDates.join(', ')}) as done and queued for Google Calendar update.`, 'left');
       return;
     }
 
