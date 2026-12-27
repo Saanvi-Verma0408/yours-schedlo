@@ -81,6 +81,7 @@ let siteElapsedSeconds = 0;
 let handlingAuthSession = false;
 let googleCalendarToken = null;
 let googleCalendarTokenExpiry = 0;
+let gcalSyncInFlight = false;
 let otherTasksCompletedSinceMiss = 0;
 
 function saveState() {
@@ -568,7 +569,7 @@ function archiveCompletedSlot(slot) {
 }
 
 async function syncCompletedSlotsToGCalIfConnected() {
-  if (!hasValidGCalToken()) return;
+  if (!hasValidGCalToken() || gcalSyncInFlight) return;
   const doneArchive = state.completedGCalSlots || [];
   const syncMap = state.gcalSyncMap || {};
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -732,12 +733,14 @@ function runTaskCommand(text, isRecurring, feedId) {
     if (norm === 'tasks' || norm === 'task') {
       state.tasks = [];
       state.schedule = [];
+      state.gcalSyncMap = {};
+      state.completedGCalSlots = [];
       state.completedRecurringByDate = {};
       saveState();
       renderProfileHub();
       renderScheduleLedger();
       pushAllToCloud();
-      appendBubble(feedId, 'Cleared all tasks and schedule slots.', 'left');
+      appendBubble(feedId, 'Cleared all tasks, schedule slots, and calendar sync mappings.', 'left');
       return;
     }
 
@@ -768,13 +771,14 @@ function runTaskCommand(text, isRecurring, feedId) {
   if (/^reset[-_\s]?schedule$/i.test(trimmed)) {
     state.tasks = [];
     state.schedule = [];
+    state.gcalSyncMap = {};
     state.completedGCalSlots = [];
     state.completedRecurringByDate = {};
     saveState();
     renderProfileHub();
     renderScheduleLedger();
     pushAllToCloud();
-    appendBubble(feedId, 'Cleared tasks and schedule slots.', 'left');
+    appendBubble(feedId, 'Cleared tasks, schedule slots, and calendar sync mappings.', 'left');
     return;
   }
 
@@ -1662,22 +1666,6 @@ function clearGCalToken() {
   googleCalendarTokenExpiry = 0;
 }
 
-function waitForGIS(timeoutMs = 8000) {
-  return new Promise((resolve, reject) => {
-    if (window.google?.accounts?.oauth2) return resolve(window.google.accounts.oauth2);
-    const start = Date.now();
-    const timer = setInterval(() => {
-      if (window.google?.accounts?.oauth2) {
-        clearInterval(timer);
-        resolve(window.google.accounts.oauth2);
-      } else if (Date.now() - start >= timeoutMs) {
-        clearInterval(timer);
-        reject(new Error('Google Identity Services script failed to load.'));
-      }
-    }, 100);
-  });
-}
-
 function requestGoogleCalendarTokenSync(oauth2, { forceConsent = false, onToken, onError }) {
   const tokenClient = oauth2.initTokenClient({
     client_id: GOOGLE_CALENDAR_CLIENT_ID,
@@ -1731,89 +1719,203 @@ function slotPayloadForGCal(slot, timeZone, syncKey = '') {
   };
 }
 
-async function findExistingGCalEventByKey(token, syncKey) {
-  if (!syncKey) return null;
-  const q = encodeURIComponent(`schedloKey='${syncKey}'`);
-  const res = await fetch(
-    `https://www.googleapis.com/calendar/v3/calendars/primary/events?privateExtendedProperty=${q}&maxResults=1`,
-    { headers: { Authorization: `Bearer ${token}` } }
-  );
-  if (!res.ok) return null;
-  const data = await res.json().catch(() => null);
-  const item = data?.items?.[0];
-  return item?.id ? item.id : null;
+async function fetchRemoteEventsInRange(token, minDate, maxDate) {
+  const timeMin = encodeURIComponent(`${minDate}T00:00:00Z`);
+  const timeMax = encodeURIComponent(`${addDaysISO(maxDate, 1)}T23:59:59Z`);
+  const items = [];
+  let pageToken = '';
+
+  for (let i = 0; i < 10; i++) {
+    const url = `https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&timeMin=${timeMin}&timeMax=${timeMax}&maxResults=250${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    if (!res.ok) return { ok: false, status: res.status, items: [] };
+    const data = await res.json().catch(() => ({}));
+    if (Array.isArray(data.items)) items.push(...data.items);
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
+  }
+  return { ok: true, status: 200, items };
 }
 
 async function syncScheduleWithToken(token) {
-  const rawSlots = state.schedule;
-  const syncMap = state.gcalSyncMap || (state.gcalSyncMap = {});
-  const doneArchive = state.completedGCalSlots || (state.completedGCalSlots = []);
-  const activeKeys = new Set();
-
-  // Deduplicate slots that share the same sync key so a single sync never POSTs twice
-  const dedupedSlots = [];
-  const seenInRun = new Set();
-  for (const s of rawSlots) {
-    const key = slotSyncKey(s);
-    if (seenInRun.has(key)) continue;
-    seenInRun.add(key);
-    dedupedSlots.push(s);
-  }
-
-  // Build a secondary lookup from normalized title+date -> existing eventId to catch edited/re-ID'd tasks
-  const titleIndex = new Map();
-  for (const [k, v] of Object.entries(syncMap)) {
-    if (!v?.eventId) continue;
-    const parts = k.split('::');
-    if (parts[0] === 'task' && parts.length >= 3) {
-      const datePart = parts[2];
-      const matchedSlot = dedupedSlots.find(s => slotSyncKey(s) === k);
-      if (matchedSlot) {
-        titleIndex.set(slotTitleSyncKey(matchedSlot), { key: k, eventId: v.eventId });
-      } else if (datePart) {
-        titleIndex.set(`prev::${datePart}::${v.eventId}`, { key: k, eventId: v.eventId });
-      }
-    }
-  }
-
-  if (!dedupedSlots.length && !doneArchive.length && !Object.keys(syncMap).length) {
-    showBanner('No scheduled slots to sync with Google Calendar.');
+  if (gcalSyncInFlight) {
+    showBanner('Google Calendar sync is already in progress.');
     return;
   }
+  gcalSyncInFlight = true;
 
-  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  let created = 0;
-  let updated = 0;
-  let deleted = 0;
-  let lastError = '';
-  let saw401 = false;
+  try {
+    const rawSlots = state.schedule;
+    const syncMap = state.gcalSyncMap || (state.gcalSyncMap = {});
+    const doneArchive = state.completedGCalSlots || (state.completedGCalSlots = []);
+    const activeKeys = new Set();
 
-  for (const s of dedupedSlots) {
-    if (saw401) break;
-    const key = slotSyncKey(s);
-    const tKey = slotTitleSyncKey(s);
-    const body = slotPayloadForGCal(s, timeZone, key);
-    const fingerprint = JSON.stringify(body);
-
-    let existing = syncMap[key];
-    if (!existing?.eventId && titleIndex.has(tKey)) {
-      const hit = titleIndex.get(tKey);
-      existing = syncMap[hit.key];
-      delete syncMap[hit.key];
-      syncMap[key] = existing;
+    // Deduplicate slots by syncKey AND by normalized title+date+start+end
+    const dedupedSlots = [];
+    const seenKeys = new Set();
+    const seenSlotSignature = new Set();
+    for (const s of rawSlots) {
+      const key = slotSyncKey(s);
+      const sig = `${(s.title || '').trim().toLowerCase()}::${s.date}::${s.start}::${s.end}`;
+      if (seenKeys.has(key) || seenSlotSignature.has(sig)) continue;
+      seenKeys.add(key);
+      seenSlotSignature.add(sig);
+      dedupedSlots.push(s);
     }
-    if (!existing?.eventId) {
-      const remoteId = await findExistingGCalEventByKey(token, key);
-      if (remoteId) {
-        existing = { eventId: remoteId, fingerprint: '', markedDone: false };
-        syncMap[key] = existing;
+
+    if (!dedupedSlots.length && !doneArchive.length && !Object.keys(syncMap).length) {
+      showBanner('No scheduled slots to sync with Google Calendar.');
+      return;
+    }
+
+    const allDates = [
+      ...dedupedSlots.map(s => s.date),
+      ...doneArchive.map(s => s.date),
+      ...Object.keys(syncMap).map(k => k.split('::').pop()).filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d))
+    ].sort();
+
+    const remoteByKey = new Map();
+    const remoteByTitleDate = new Map();
+    const remoteIdsToDelete = new Set();
+    let saw401 = false;
+
+    if (allDates.length) {
+      const remote = await fetchRemoteEventsInRange(token, allDates[0], allDates[allDates.length - 1]);
+      if (remote.status === 401) {
+        saw401 = true;
+        clearGCalToken();
+      } else if (remote.ok) {
+        for (const ev of remote.items) {
+          if (ev.status === 'cancelled' || !ev.id) continue;
+          const evKey = ev.extendedProperties?.private?.schedloKey || '';
+          const evDate = (ev.start?.dateTime || ev.start?.date || '').slice(0, 10);
+          const normTitle = (ev.summary || '').replace(/^✓\s*/, '').replace(/\s*\(\d+\/\d+\)\s*$/, '').trim().toLowerCase();
+          const tdKey = `${normTitle}::${evDate}`;
+
+          if (evKey) {
+            if (!remoteByKey.has(evKey)) remoteByKey.set(evKey, []);
+            remoteByKey.get(evKey).push(ev);
+          }
+          if (ev.extendedProperties?.private?.schedloKey || Object.values(syncMap).some(m => m?.eventId === ev.id)) {
+            if (!remoteByTitleDate.has(tdKey)) remoteByTitleDate.set(tdKey, []);
+            remoteByTitleDate.get(tdKey).push(ev);
+          }
+        }
       }
     }
 
-    activeKeys.add(key);
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    let created = 0;
+    let updated = 0;
+    let deleted = 0;
+    let lastError = '';
+    const claimedRemoteIds = new Set();
 
-    if (existing?.eventId) {
-      if (existing.fingerprint === fingerprint && !existing.markedDone) continue;
+    for (const s of dedupedSlots) {
+      if (saw401) break;
+      const key = slotSyncKey(s);
+      const tKey = slotTitleSyncKey(s);
+      const tdKey = `${(s.title || '').replace(/\s*\(\d+\/\d+\)\s*$/, '').trim().toLowerCase()}::${s.date}`;
+      const body = slotPayloadForGCal(s, timeZone, key);
+      const fingerprint = JSON.stringify(body);
+
+      const candidates = [];
+      if (syncMap[key]?.eventId) candidates.push(syncMap[key].eventId);
+      for (const ev of (remoteByKey.get(key) || [])) candidates.push(ev.id);
+      for (const ev of (remoteByTitleDate.get(tdKey) || [])) candidates.push(ev.id);
+
+      const uniqueCandidates = Array.from(new Set(candidates));
+      const primaryId = uniqueCandidates[0] || null;
+
+      // Mark extra duplicate remote events for this exact slot for deletion
+      for (let i = 1; i < uniqueCandidates.length; i++) {
+        remoteIdsToDelete.add(uniqueCandidates[i]);
+      }
+
+      activeKeys.add(key);
+
+      if (primaryId) {
+        claimedRemoteIds.add(primaryId);
+        const existing = syncMap[key];
+        if (existing?.eventId === primaryId && existing.fingerprint === fingerprint && !existing.markedDone) {
+          continue;
+        }
+
+        const patchRes = await fetch(
+          `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(primaryId)}`,
+          {
+            method: 'PATCH',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify(body)
+          }
+        );
+
+        if (patchRes.ok) {
+          syncMap[key] = { eventId: primaryId, fingerprint, markedDone: false };
+          updated += 1;
+          continue;
+        }
+
+        if (patchRes.status === 401) {
+          saw401 = true;
+          clearGCalToken();
+          const errData = await patchRes.json().catch(() => ({}));
+          lastError = errData?.error?.message || 'HTTP 401';
+          break;
+        }
+        if (patchRes.status !== 404 && patchRes.status !== 410) {
+          const errData = await patchRes.json().catch(() => ({}));
+          lastError = errData?.error?.message || `HTTP ${patchRes.status}`;
+          continue;
+        }
+        delete syncMap[key];
+      }
+
+      const postRes = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(body)
+      });
+
+      if (postRes.ok) {
+        const createdEvt = await postRes.json().catch(() => ({}));
+        if (createdEvt?.id) {
+          syncMap[key] = { eventId: createdEvt.id, fingerprint, markedDone: false };
+          claimedRemoteIds.add(createdEvt.id);
+        }
+        created += 1;
+      } else {
+        const errData = await postRes.json().catch(() => ({}));
+        lastError = errData?.error?.message || `HTTP ${postRes.status}`;
+        if (postRes.status === 401) {
+          saw401 = true;
+          clearGCalToken();
+          break;
+        }
+      }
+    }
+
+    for (const dSlot of doneArchive) {
+      if (saw401) break;
+      const key = slotSyncKey(dSlot);
+      const existing = syncMap[key];
+      if (!existing?.eventId) continue;
+      activeKeys.add(key);
+      claimedRemoteIds.add(existing.eventId);
+      if (existing.markedDone) continue;
+
+      const doneBody = {
+        ...slotPayloadForGCal(dSlot, timeZone, key),
+        summary: /^✓\s/.test(dSlot.title) ? dSlot.title : `✓ ${dSlot.title}`,
+        description: `Status: Done${dSlot.deadline && dSlot.deadline !== 'None' ? ` | Deadline: ${dSlot.deadline}` : ''}`,
+        colorId: '2'
+      };
 
       const patchRes = await fetch(
         `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(existing.eventId)}`,
@@ -1823,129 +1925,84 @@ async function syncScheduleWithToken(token) {
             Authorization: `Bearer ${token}`,
             'Content-Type': 'application/json'
           },
-          body: JSON.stringify(body)
+          body: JSON.stringify(doneBody)
         }
       );
 
       if (patchRes.ok) {
-        syncMap[key] = { eventId: existing.eventId, fingerprint, markedDone: false };
+        syncMap[key] = { ...existing, fingerprint: JSON.stringify(doneBody), markedDone: true };
         updated += 1;
-        continue;
-      }
-
-      if (patchRes.status === 401) {
+      } else if (patchRes.status === 404 || patchRes.status === 410) {
+        delete syncMap[key];
+        activeKeys.delete(key);
+      } else if (patchRes.status === 401) {
         saw401 = true;
         clearGCalToken();
         const errData = await patchRes.json().catch(() => ({}));
         lastError = errData?.error?.message || 'HTTP 401';
         break;
       }
-      if (patchRes.status === 404 || patchRes.status === 410) {
-        delete syncMap[key];
-        existing = null;
-      }
     }
 
-    const postRes = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(body)
-    });
-
-    if (postRes.ok) {
-      const createdEvt = await postRes.json().catch(() => ({}));
-      if (createdEvt?.id) {
-        syncMap[key] = { eventId: createdEvt.id, fingerprint, markedDone: false };
-      }
-      created += 1;
-    } else {
-      const errData = await postRes.json().catch(() => ({}));
-      lastError = errData?.error?.message || `HTTP ${postRes.status}`;
-      if (postRes.status === 401) {
+    // Delete duplicate remote events that were claimed by another key
+    for (const dupId of remoteIdsToDelete) {
+      if (saw401 || claimedRemoteIds.has(dupId)) continue;
+      const delRes = await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(dupId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` }
+        }
+      );
+      if (delRes.ok || delRes.status === 404 || delRes.status === 410) {
+        deleted += 1;
+      } else if (delRes.status === 401) {
         saw401 = true;
         clearGCalToken();
         break;
       }
     }
-  }
 
-  for (const dSlot of doneArchive) {
-    if (saw401) break;
-    const key = slotSyncKey(dSlot);
-    const existing = syncMap[key];
-    if (!existing?.eventId) continue;
-    activeKeys.add(key);
-    if (existing.markedDone) continue;
-
-    const doneBody = {
-      ...slotPayloadForGCal(dSlot, timeZone, key),
-      summary: /^✓\s/.test(dSlot.title) ? dSlot.title : `✓ ${dSlot.title}`,
-      description: `Status: Done${dSlot.deadline && dSlot.deadline !== 'None' ? ` | Deadline: ${dSlot.deadline}` : ''}`,
-      colorId: '2'
-    };
-
-    const patchRes = await fetch(
-      `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(existing.eventId)}`,
-      {
-        method: 'PATCH',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(doneBody)
+    // Remove stale syncMap entries no longer in active schedule
+    for (const [key, entry] of Object.entries(syncMap)) {
+      if (saw401) break;
+      if (activeKeys.has(key) || !entry?.eventId) continue;
+      if (claimedRemoteIds.has(entry.eventId)) {
+        delete syncMap[key];
+        continue;
       }
-    );
-
-    if (patchRes.ok) {
-      syncMap[key] = { ...existing, fingerprint: JSON.stringify(doneBody), markedDone: true };
-      updated += 1;
-    } else if (patchRes.status === 404 || patchRes.status === 410) {
-      delete syncMap[key];
-      activeKeys.delete(key);
-    } else if (patchRes.status === 401) {
-      saw401 = true;
-      clearGCalToken();
-      const errData = await patchRes.json().catch(() => ({}));
-      lastError = errData?.error?.message || 'HTTP 401';
-      break;
-    }
-  }
-
-  for (const [key, entry] of Object.entries(syncMap)) {
-    if (saw401) break;
-    if (activeKeys.has(key) || !entry?.eventId) continue;
-    const delRes = await fetch(
-      `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(entry.eventId)}`,
-      {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` }
+      const delRes = await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(entry.eventId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` }
+        }
+      );
+      if (delRes.ok || delRes.status === 404 || delRes.status === 410) {
+        delete syncMap[key];
+        deleted += 1;
+      } else if (delRes.status === 401) {
+        saw401 = true;
+        clearGCalToken();
+        break;
       }
-    );
-    if (delRes.ok || delRes.status === 404 || delRes.status === 410) {
-      delete syncMap[key];
-      deleted += 1;
-    } else if (delRes.status === 401) {
-      saw401 = true;
-      clearGCalToken();
-      break;
     }
-  }
 
-  saveState();
+    saveState();
 
-  const summary = `${created} added, ${updated} updated, ${deleted} removed`;
-  if (saw401) {
-    showBanner(`Google Calendar token rejected (401). Allow popups for this site and click "Add to Google Calendar" again.`);
-    return;
+    const summary = `${created} added, ${updated} updated, ${deleted} removed`;
+    if (saw401) {
+      showBanner(`Google Calendar token rejected (401). Allow popups for this site and click "Add to Google Calendar" again.`);
+      return;
+    }
+    showBanner(
+      lastError
+        ? `Google Calendar sync partial (${summary}) — ${lastError}.`
+        : `Google Calendar synced (${summary}).`
+    );
+  } finally {
+    gcalSyncInFlight = false;
   }
-  showBanner(
-    lastError
-      ? `Google Calendar sync partial (${summary}) — ${lastError}.`
-      : `Google Calendar synced (${summary}).`
-  );
 }
 
 function connectGoogleCalendar() {
