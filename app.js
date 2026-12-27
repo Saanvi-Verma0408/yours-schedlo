@@ -196,6 +196,10 @@ function parseSplittability(raw) {
   return 'maybe';
 }
 
+function isExplicitTimeRangeToken(raw) {
+  return /^\s*\d{1,2}:\d{2}\s*[-–]\s*\d{1,2}:\d{2}(\s*,\s*\d{1,2}:\d{2}\s*[-–]\s*\d{1,2}:\d{2})*\s*$/.test(raw || '');
+}
+
 function parseScheduleTokens(raw) {
   const cleaned = (raw || '').trim().toLowerCase();
   const dates = new Set();
@@ -934,6 +938,8 @@ function runTaskCommand(text, isRecurring, feedId) {
   const range = parseTimeRangeToMinutes(parts[1] || trimmed);
   const whenTokens = parseScheduleTokens(parts[0] || '');
   const looksLikeUnavailable =
+    parts.length >= 2 &&
+    !isExplicitTimeRangeToken(parts[1] || '') &&
     Boolean(range) &&
     (whenTokens.dates.size > 0 || whenTokens.days.size > 0) &&
     !/\b(study|read|essay|report|lab|code|gym|email|revise|call|meeting|meet|exemplar|phy|chem|bio|histo|eco|pol|geo|ger|eng|math|it|walk)\b/i.test(parts[0] || '');
@@ -958,9 +964,14 @@ function runTaskCommand(text, isRecurring, feedId) {
     return;
   }
 
-  const taskWhen = parseScheduleTokens(parts[1] || '');
-  const parsedRanges = parseTimeRangesToMinutes(parts[2] || '') || parseTimeRangesToMinutes(parts[1] || '');
-  const preferredRange = parseTimeRangeToMinutes(parts[2] || '') || parseTimeRangeToMinutes(parts[1] || '');
+  const part1IsTimeSlot = isExplicitTimeRangeToken(parts[1] || '');
+  const taskWhen = part1IsTimeSlot
+    ? { dates: new Set([localDateISO(0)]), days: new Set(), isAll: false }
+    : parseScheduleTokens(parts[1] || '');
+
+  const timeSlotRaw = part1IsTimeSlot ? parts[1] : (parts[2] || '');
+  const parsedRanges = parseTimeRangesToMinutes(timeSlotRaw);
+  const preferredRange = parseTimeRangeToMinutes(timeSlotRaw);
 
   const lastPart = (parts[parts.length - 1] || '').trim().toLowerCase();
   const hasExplicitSplitAtEnd = ['yes', 'y', 'true', 'no', 'n', 'false', 'maybe'].includes(lastPart);
@@ -975,6 +986,7 @@ function runTaskCommand(text, isRecurring, feedId) {
   const deadline = deadlineMeta ? deadlineMeta.raw : null;
 
   const explicitDuration =
+    parseDurationMinutes(rawDeadlinePart || '') ||
     parseDurationMinutes(parts[2] || '') ||
     parseDurationMinutes(parts[1] || '') ||
     null;
@@ -985,12 +997,12 @@ function runTaskCommand(text, isRecurring, feedId) {
   const ratio = state.learning[keyword]?.avgRatio || 1;
 
   let learnedEst;
-  if (parsedRanges.length > 1 && splittability === 'yes') {
+  if (explicitDuration) {
+    learnedEst = Math.round(explicitDuration * ratio);
+  } else if (parsedRanges.length > 1 && splittability === 'yes') {
     learnedEst = parsedRanges.reduce((sum, r) => sum + r.minutes, 0);
   } else if (preferredRange) {
     learnedEst = preferredRange.minutes;
-  } else if (explicitDuration) {
-    learnedEst = Math.round(explicitDuration * ratio);
   } else {
     learnedEst = Math.round((KEYWORD_PRESETS[keyword] || 30) * ratio);
   }
@@ -1050,7 +1062,8 @@ function runTaskCommand(text, isRecurring, feedId) {
     ? ` (WARNING: could not fit ${learnedEst}m before ${deadline})`
     : '';
   const verb = existingTask ? 'Updated' : 'Added';
-  appendBubble(feedId, `${verb} "${title}" (${learnedEst}m, split: ${splittability})${note}.`, 'left');
+  const slotNote = preferredRange ? `, slot: ${toHHMM(preferredRange.start)}–${toHHMM(preferredRange.end)}` : '';
+  appendBubble(feedId, `${verb} "${title}" (${learnedEst}m${slotNote}, split: ${splittability})${note}.`, 'left');
 }
 
 function sendChat(channel) {
