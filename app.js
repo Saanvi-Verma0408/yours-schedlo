@@ -1365,7 +1365,7 @@ function runTaskCommand(text, isRecurring, feedId) {
     id: taskId,
     title,
     isRecurring: Boolean(isRecurring),
-    targetDates: Array.from(pinnedDates),
+    targetDates: isRecurring ? [] : Array.from(pinnedDates),
     targetDays: newDays,
     preferredStart: preferredRange ? preferredRange.start : null,
     preferredEnd: preferredRange ? preferredRange.end : null,
@@ -1654,6 +1654,60 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       return startMin < sEnd && endMin > sStart;
     });
 
+  const evictConflictsForAnchor = (dateStr, startMin, endMin) => {
+    for (let i = slots.length - 1; i >= 0; i--) {
+      const s = slots[i];
+      if (s.date !== dateStr || s.isSleep || s.isRecurringAnchor) continue;
+      const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
+      const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
+      if (startMin < sEnd && endMin > sStart) {
+        slots.splice(i, 1);
+      }
+    }
+  };
+
+  const pushSlot = (task, dateStr, startMin, endMin, deadlineMissed = false, isRecurringAnchor = false, segIndex = null) => {
+    const key = segIndex != null ? `${task.id}::${dateStr}::seg${segIndex}` : `${task.id}::${dateStr}`;
+    if (placedTaskDates.has(key)) return;
+    placedTaskDates.add(key);
+    slots.push({
+      taskId: task.id,
+      title: segIndex != null ? `${task.title} (${segIndex + 1})` : task.title,
+      date: dateStr,
+      startMin,
+      endMin,
+      start: toHHMM(startMin),
+      end: toHHMM(endMin),
+      deadline: task.deadline || 'None',
+      deadlineMeta: task.deadlineMeta || null,
+      deadlineMissed,
+      isBreak: false,
+      isRecurringAnchor,
+      segmentIndex: segIndex ?? undefined
+    });
+  };
+
+  // Place anchoredRecurring FIRST so stale/locked floating slots never block them
+  for (const t of anchoredRecurring) {
+    const datesToPin = targetDatesSet
+      ? Array.from(targetDatesSet)
+      : [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].map(d => localDateISO(d));
+    const prefDur = typeof t.preferredEnd === 'number'
+      ? Math.max(10, t.preferredEnd - t.preferredStart)
+      : t.estimatedMinutes;
+
+    for (const d of datesToPin) {
+      const dowKey = dayKeys[new Date(`${d}T00:00:00`).getDay()];
+      const dayAllowed = !t.targetDays?.length || t.targetDays.includes(dowKey);
+      if (!dayAllowed) continue;
+      if (isRecurringDoneOnDate(t.title, d)) continue;
+      if (isUnavailableSlot(d, t.preferredStart, t.preferredStart + prefDur)) continue;
+
+      evictConflictsForAnchor(d, t.preferredStart, t.preferredStart + prefDur);
+      pushSlot(t, d, t.preferredStart, t.preferredStart + prefDur, false, true);
+    }
+  }
+
   if (Array.isArray(existingSlotsToKeep) && existingSlotsToKeep.length) {
     const activePendingIds = new Set(pending.map(t => t.id));
     for (const s of existingSlotsToKeep) {
@@ -1713,27 +1767,6 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       return { date: dateStr, start: win.start, end: win.end };
     }
     return null;
-  };
-
-  const pushSlot = (task, dateStr, startMin, endMin, deadlineMissed = false, isRecurringAnchor = false, segIndex = null) => {
-    const key = segIndex != null ? `${task.id}::${dateStr}::seg${segIndex}` : `${task.id}::${dateStr}`;
-    if (placedTaskDates.has(key)) return;
-    placedTaskDates.add(key);
-    slots.push({
-      taskId: task.id,
-      title: segIndex != null ? `${task.title} (${segIndex + 1})` : task.title,
-      date: dateStr,
-      startMin,
-      endMin,
-      start: toHHMM(startMin),
-      end: toHHMM(endMin),
-      deadline: task.deadline || 'None',
-      deadlineMeta: task.deadlineMeta || null,
-      deadlineMissed,
-      isBreak: false,
-      isRecurringAnchor,
-      segmentIndex: segIndex ?? undefined
-    });
   };
 
   const placeInExplicitRanges = (task, dateStr, ranges) => {
@@ -1895,17 +1928,6 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     cursorsByDate.set(dateStr, cursor + task.estimatedMinutes + 10);
     return true;
   };
-
-  for (const t of anchoredRecurring) {
-    const datesToPin = targetDatesSet
-      ? Array.from(targetDatesSet)
-      : (t.targetDates?.length ? t.targetDates : [0, 1, 2, 3, 4, 5, 6].map(d => localDateISO(d)));
-    for (const d of datesToPin) {
-      const dowKey = dayKeys[new Date(`${d}T00:00:00`).getDay()];
-      const dayAllowed = !t.targetDays?.length || t.targetDays.includes(dowKey);
-      if (dayAllowed) placeOnDate(t, d, true);
-    }
-  }
 
   const deferredRelatives = [];
 
