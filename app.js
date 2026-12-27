@@ -200,6 +200,16 @@ function isExplicitTimeRangeToken(raw) {
   return /^\s*\d{1,2}:\d{2}\s*[-–]\s*\d{1,2}:\d{2}(\s*,\s*\d{1,2}:\d{2}\s*[-–]\s*\d{1,2}:\d{2})*\s*$/.test(raw || '');
 }
 
+function parseRelativeAnchor(raw) {
+  const clean = (raw || '').trim();
+  if (!clean) return null;
+  const m = clean.match(/^(after|before)\s+(.+)$/i);
+  if (!m) return null;
+  const targetTitle = m[2].trim();
+  if (!targetTitle) return null;
+  return { relation: m[1].toLowerCase(), targetTitle };
+}
+
 function parseScheduleTokens(raw) {
   const cleaned = (raw || '').trim().toLowerCase();
   const dates = new Set();
@@ -940,6 +950,7 @@ function runTaskCommand(text, isRecurring, feedId) {
   const looksLikeUnavailable =
     parts.length >= 2 &&
     !isExplicitTimeRangeToken(parts[1] || '') &&
+    !parseRelativeAnchor(parts[1] || '') &&
     Boolean(range) &&
     (whenTokens.dates.size > 0 || whenTokens.days.size > 0) &&
     !/\b(study|read|essay|report|lab|code|gym|email|revise|call|meeting|meet|exemplar|phy|chem|bio|histo|eco|pol|geo|ger|eng|math|it|walk)\b/i.test(parts[0] || '');
@@ -964,12 +975,16 @@ function runTaskCommand(text, isRecurring, feedId) {
     return;
   }
 
+  const part1Rel = parseRelativeAnchor(parts[1] || '');
+  const part2Rel = parseRelativeAnchor(parts[2] || '');
+  const relativeAnchor = part1Rel || part2Rel || null;
+
   const part1IsTimeSlot = isExplicitTimeRangeToken(parts[1] || '');
-  const taskWhen = part1IsTimeSlot
+  const taskWhen = (part1IsTimeSlot || part1Rel)
     ? { dates: new Set([localDateISO(0)]), days: new Set(), isAll: false }
     : parseScheduleTokens(parts[1] || '');
 
-  const timeSlotRaw = part1IsTimeSlot ? parts[1] : (parts[2] || '');
+  const timeSlotRaw = part1IsTimeSlot ? parts[1] : (part2Rel ? '' : (parts[2] || ''));
   const parsedRanges = parseTimeRangesToMinutes(timeSlotRaw);
   const preferredRange = parseTimeRangeToMinutes(timeSlotRaw);
 
@@ -1040,6 +1055,7 @@ function runTaskCommand(text, isRecurring, feedId) {
     preferredStart: preferredRange ? preferredRange.start : null,
     preferredEnd: preferredRange ? preferredRange.end : null,
     preferredRanges: parsedRanges.length ? parsedRanges : [],
+    relativeAnchor,
     deadlineMeta,
     splittability,
     deferredAfterOthers: false,
@@ -1062,7 +1078,9 @@ function runTaskCommand(text, isRecurring, feedId) {
     ? ` (WARNING: could not fit ${learnedEst}m before ${deadline})`
     : '';
   const verb = existingTask ? 'Updated' : 'Added';
-  const slotNote = preferredRange ? `, slot: ${toHHMM(preferredRange.start)}–${toHHMM(preferredRange.end)}` : '';
+  const slotNote = preferredRange
+    ? `, slot: ${toHHMM(preferredRange.start)}–${toHHMM(preferredRange.end)}`
+    : (relativeAnchor ? `, ${relativeAnchor.relation} "${relativeAnchor.targetTitle}"` : '');
   appendBubble(feedId, `${verb} "${title}" (${learnedEst}m${slotNote}, split: ${splittability})${note}.`, 'left');
 }
 
@@ -1311,6 +1329,16 @@ function buildSlotsForDates(targetDatesSet) {
     return null;
   };
 
+  const findAnchorSlotOnDate = (dateStr, targetTitle) => {
+    const q = (targetTitle || '').trim().toLowerCase();
+    if (!q) return null;
+    const matches = slots.filter(s => s.date === dateStr && !s.isSleep && (s.title || '').toLowerCase().includes(q));
+    if (!matches.length) return null;
+    const minStart = Math.min(...matches.map(s => (typeof s.startMin === 'number' ? s.startMin : toMin(s.start))));
+    const maxEnd = Math.max(...matches.map(s => (typeof s.endMin === 'number' ? s.endMin : toMin(s.end))));
+    return { start: minStart, end: maxEnd };
+  };
+
   const pushSlot = (task, dateStr, startMin, endMin, deadlineMissed = false, isRecurringAnchor = false) => {
     const key = `${task.id}::${dateStr}`;
     if (placedTaskDates.has(key)) return;
@@ -1365,7 +1393,7 @@ function buildSlotsForDates(targetDatesSet) {
     return true;
   };
 
-  const placeOnDate = (task, dateStr, forceAnchor = false) => {
+  const placeOnDate = (task, dateStr, forceAnchor = false, deferIfAnchorMissing = false) => {
     if (placedTaskDates.has(`${task.id}::${dateStr}`)) return true;
     if (task.isRecurring && isRecurringDoneOnDate(task.title, dateStr)) return true;
 
@@ -1393,6 +1421,36 @@ function buildSlotsForDates(targetDatesSet) {
         return true;
       }
       if (forceAnchor) return false;
+    }
+
+    if (task.relativeAnchor && !task.deferredAfterOthers) {
+      const anchorSlot = findAnchorSlotOnDate(dateStr, task.relativeAnchor.targetTitle);
+      if (!anchorSlot && deferIfAnchorMissing) return false;
+
+      if (anchorSlot) {
+        const dur = task.estimatedMinutes;
+        if (task.relativeAnchor.relation === 'after') {
+          let cursor = Math.max(anchorSlot.end, todayFloor);
+          while (
+            cursor + dur <= activeSpan[1] - freeBufferMin &&
+            (isUnavailableSlot(dateStr, cursor, cursor + dur) || overlapsExisting(dateStr, cursor, cursor + dur))
+          ) {
+            cursor += 10;
+          }
+          if (cursor + dur <= activeSpan[1] - freeBufferMin) {
+            pushSlot(task, dateStr, cursor, cursor + dur, false, Boolean(task.isRecurring));
+            cursorsByDate.set(dateStr, Math.max(cursorsByDate.get(dateStr) ?? 0, cursor + dur + 10));
+            return true;
+          }
+        } else if (task.relativeAnchor.relation === 'before') {
+          const ceiling = hasDeadline ? Math.min(anchorSlot.start, deadlineCeiling) : anchorSlot.start;
+          const found = findLatestSlotBeforeDeadline(dateStr, Math.min(activeSpan[0], todayFloor), dur, ceiling);
+          if (found) {
+            pushSlot(task, dateStr, found.start, found.end, false, Boolean(task.isRecurring));
+            return true;
+          }
+        }
+      }
     }
 
     if (hasDeadline && !task.deferredAfterOthers) {
@@ -1444,9 +1502,13 @@ function buildSlotsForDates(targetDatesSet) {
     }
   }
 
+  const deferredRelatives = [];
+
   for (const t of pinnedTasks) {
     for (const d of t.targetDates) {
-      if (!targetDatesSet || targetDatesSet.has(d)) placeOnDate(t, d);
+      if (targetDatesSet && !targetDatesSet.has(d)) continue;
+      const ok = placeOnDate(t, d, false, Boolean(t.relativeAnchor));
+      if (!ok && t.relativeAnchor) deferredRelatives.push({ task: t, date: d });
     }
   }
 
@@ -1458,12 +1520,24 @@ function buildSlotsForDates(targetDatesSet) {
       const dowKey = dayKeys[new Date(`${dateStr}T00:00:00`).getDay()];
       const dayAllowed = !t.isRecurring || !t.targetDays?.length || t.targetDays.includes(dowKey);
 
-      if (dayAllowed && placeOnDate(t, dateStr)) {
-        placed = true;
+      if (dayAllowed) {
+        const ok = placeOnDate(t, dateStr, false, Boolean(t.relativeAnchor));
+        if (ok) {
+          placed = true;
+        } else if (t.relativeAnchor && attempt === 0) {
+          deferredRelatives.push({ task: t, date: dateStr });
+          placed = true;
+        } else {
+          offset += 1;
+        }
       } else {
         offset += 1;
       }
     }
+  }
+
+  for (const item of deferredRelatives) {
+    placeOnDate(item.task, item.date, false, false);
   }
 
   const taskDates = new Set(slots.filter(s => !s.isSleep).map(s => s.date));
