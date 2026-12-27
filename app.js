@@ -1042,7 +1042,7 @@ function sendChat(channel) {
   }
   if (trailingRegen) {
     generateSchedule();
-    appendBubble(cfg.feed, 'Regenerated schedule keeping your previous command in mind.', 'left');
+    appendBubble(feedId, 'Regenerated schedule keeping your previous command in mind.', 'left');
   }
 }
 
@@ -1534,47 +1534,6 @@ function requestGoogleCalendarTokenSync(oauth2, { forceConsent = false, onToken,
   tokenClient.requestAccessToken({ prompt: forceConsent ? 'consent' : '' });
 }
 
-function redirectToGoogleCalendarOAuth() {
-  if (!GOOGLE_CALENDAR_CLIENT_ID) {
-    showBanner('Missing GOOGLE_CALENDAR_CLIENT_ID.');
-    return;
-  }
-  const stateNonce = crypto.randomUUID();
-  sessionStorage.setItem('schedlo_gcal_oauth_state', stateNonce);
-  sessionStorage.setItem('schedlo_gcal_pending_sync', '1');
-  const redirectUri = `${window.location.origin}${window.location.pathname}`;
-  const params = new URLSearchParams({
-    client_id: GOOGLE_CALENDAR_CLIENT_ID,
-    redirect_uri: redirectUri,
-    response_type: 'token',
-    scope: 'https://www.googleapis.com/auth/calendar.events',
-    include_granted_scopes: 'true',
-    state: stateNonce
-  });
-  window.location.assign(`https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
-}
-
-function consumeImplicitGCalTokenFromHash() {
-  const h = window.location.hash || '';
-  if (!h.includes('access_token=')) return false;
-  const params = new URLSearchParams(h.replace(/^#/, ''));
-  const token = params.get('access_token');
-  const returnedState = params.get('state');
-  const expectedState = sessionStorage.getItem('schedlo_gcal_oauth_state');
-  if (!token || (expectedState && returnedState !== expectedState)) return false;
-
-  sessionStorage.removeItem('schedlo_gcal_oauth_state');
-  googleCalendarToken = token;
-  googleCalendarTokenExpiry = Date.now() + (Number(params.get('expires_in')) || 3600) * 1000;
-  window.history.replaceState({}, document.title, window.location.pathname + window.location.search);
-
-  if (sessionStorage.getItem('schedlo_gcal_pending_sync') === '1') {
-    sessionStorage.removeItem('schedlo_gcal_pending_sync');
-    syncScheduleWithToken(token);
-  }
-  return true;
-}
-
 function slotSyncKey(slot) {
   if (slot.isSleep) {
     const kind = /^sleep\s*\(cont\.\)/i.test(slot.title || '') ? 'sleep-cont' : 'sleep';
@@ -1613,6 +1572,7 @@ async function syncScheduleWithToken(token) {
   let saw401 = false;
 
   for (const s of slots) {
+    if (saw401) break;
     const key = slotSyncKey(s);
     activeKeys.add(key);
     const body = slotPayloadForGCal(s, timeZone);
@@ -1645,7 +1605,7 @@ async function syncScheduleWithToken(token) {
         clearGCalToken();
         const errData = await patchRes.json().catch(() => ({}));
         lastError = errData?.error?.message || 'HTTP 401';
-        continue;
+        break;
       }
     }
 
@@ -1670,11 +1630,13 @@ async function syncScheduleWithToken(token) {
       if (postRes.status === 401) {
         saw401 = true;
         clearGCalToken();
+        break;
       }
     }
   }
 
   for (const dSlot of doneArchive) {
+    if (saw401) break;
     const key = slotSyncKey(dSlot);
     const existing = syncMap[key];
     if (!existing?.eventId) continue;
@@ -1711,10 +1673,12 @@ async function syncScheduleWithToken(token) {
       clearGCalToken();
       const errData = await patchRes.json().catch(() => ({}));
       lastError = errData?.error?.message || 'HTTP 401';
+      break;
     }
   }
 
   for (const [key, entry] of Object.entries(syncMap)) {
+    if (saw401) break;
     if (activeKeys.has(key) || !entry?.eventId) continue;
     const delRes = await fetch(
       `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(entry.eventId)}`,
@@ -1729,6 +1693,7 @@ async function syncScheduleWithToken(token) {
     } else if (delRes.status === 401) {
       saw401 = true;
       clearGCalToken();
+      break;
     }
   }
 
@@ -1736,7 +1701,7 @@ async function syncScheduleWithToken(token) {
 
   const summary = `${created} added, ${updated} updated, ${deleted} removed`;
   if (saw401) {
-    showBanner(`Google Calendar token expired (${summary}). Click "Add to Google Calendar" again to reconnect.`);
+    showBanner(`Google Calendar token rejected (401). Allow popups for this site and click "Add to Google Calendar" again.`);
     return;
   }
   showBanner(
@@ -1749,7 +1714,7 @@ async function syncScheduleWithToken(token) {
 function connectGoogleCalendar() {
   const slots = state.schedule;
   const syncMap = state.gcalSyncMap || (state.gcalSyncMap = {});
-  const doneArchive = state.completedGCalSlots || (state.completedGCalSlots = []);
+  const doneArchive = state.completedGCalSlots || (state.completedGCalSlots = {});
 
   if (!slots.length && !doneArchive.length && !Object.keys(syncMap).length) {
     showBanner('No scheduled slots to sync with Google Calendar.');
@@ -1769,8 +1734,7 @@ function connectGoogleCalendar() {
 
   const oauth2 = window.google?.accounts?.oauth2;
   if (!oauth2) {
-    showBanner('Google sign-in popup script is still loading — redirecting to Google Calendar auth...');
-    redirectToGoogleCalendarOAuth();
+    showBanner('Google sign-in script is still loading. Try again in a moment.');
     return;
   }
 
@@ -1778,8 +1742,7 @@ function connectGoogleCalendar() {
     forceConsent: false,
     onToken: token => syncScheduleWithToken(token),
     onError: err => {
-      showBanner(`${err.message} Redirecting to Google Calendar auth...`);
-      redirectToGoogleCalendarOAuth();
+      showBanner(`${err.message} Check Google Cloud Authorized JavaScript origins and popup blockers.`);
     }
   });
 }
@@ -2039,7 +2002,6 @@ if (supabaseClient) {
   });
 }
 
-consumeImplicitGCalTokenFromHash();
 hydrateSetupStep1Inputs();
 renderProfileHub();
 renderScheduleLedger();
