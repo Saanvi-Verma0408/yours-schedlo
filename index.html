@@ -75,13 +75,14 @@
         <div class="manual-box">
           <h2>General</h2>
           <ul>
-            <li>Enter all dates in the <span class="kw">YY-MM-DD</span> format</li>
-            <li>Enter all days as <span class="kw">short forms</span>- <span class="kw">Mon, Tue, Wed, Thurs, Fri</span></li>
+            <li>Enter all dates in the <span class="kw">YY-MM-DD</span>, <span class="kw">MM-DD</span>, or <span class="kw">YYYY-MM-DD</span> format (or <span class="kw">today</span> / <span class="kw">tomorrow</span>)</li>
+            <li>Enter all days as <span class="kw">short forms</span>- <span class="kw">Mon, Tue, Wed, Thurs, Fri, Sat, Sun</span></li>
             <li>Enter all times in the <span class="kw">24 Hour clock</span> as <span class="kw">HH:MM</span></li>
-            <li>Enter time periods with an <span class="kw">en dash (–)</span>. For eg- <span class="kw">13:00–14:00</span></li>
+            <li>Enter time periods with an <span class="kw">en dash (–)</span> or hyphen. For eg- <span class="kw">13:00–14:00</span></li>
             <li>Separate information using a <span class="kw">semicolon (;)</span></li>
             <li>Separate sub-information using a <span class="kw">comma (,)</span></li>
             <li>Enter a <span class="kw">semicolon (;)</span> after a command followed by <span class="kw">Regenerate</span> to regenerate the schedule keeping the preceding command in mind.</li>
+            <li>Add <span class="kw">urgent/high/important</span> for higher importance, or <span class="kw">hard/difficult</span> for higher difficulty.</li>
           </ul>
         </div>
 
@@ -92,24 +93,33 @@
               <br /><span class="kw">Days(s); Time(s)</span>
               <br />With multiple days and times separated by <span class="kw">commas (,)</span></li>
             <li>Enter recurring tasks in the following format-
-              <br /><span class="kw">Task Name; Day(s); Time(s)</span>
+              <br /><span class="kw">Task Name; Day(s); Time(s); Deadline; Splittable (yes/no/maybe)</span>
               <br />With multiple days and times separated by <span class="kw">commas (,)</span></li>
+            <li>Update your sleep schedule with-
+              <br /><span class="kw">Sleep; Day(s); HH:MM–HH:MM; yes/no</span></li>
             <li>Only enter a <span class="kw">single task</span> in a single prompt</li>
           </ul>
         </div>
 
         <div class="manual-box">
-          <h2>Adding Tasks</h2>
+          <h2>Adding &amp; Editing Tasks</h2>
           <ul>
             <li>Enter each task in the following format-
-              <br /><span class="kw">Task Name; Day(s); Time(s); Deadline</span>
+              <br /><span class="kw">Task Name; Day(s); Time(s); Deadline; Splittable (yes/no/maybe)</span>
               <br />With multiple days and times separated by <span class="kw">commas (,)</span></li>
             <li>If any data is not available then simply write an <span class="kw">en dash (–)</span></li>
             <li>If any task can only be performed before/after a previous one, in the time, enter <span class="kw">before/after [task name]</span></li>
+            <li>Cadence deadlines are supported as- <span class="kw">count, interval, scope</span> (e.g. <span class="kw">3, 1w, month</span>)</li>
+            <li>Pin/move a task to a specific time or date with-
+              <br /><span class="kw">rn- Task Name</span>, <span class="kw">18:30- Task Name</span>, <span class="kw">01-05- Task Name</span>, or <span class="kw">01-05, 18:30- Task Name</span></li>
             <li>Enter unavailable times in the following format-
               <br /><span class="kw">Date(s); Time(s)</span></li>
-            <li>Enter <span class="kw">Regenerate- Day(s)</span> to regenerate the schedule</li>
-            <li>Enter <span class="kw">Done- Task name</span> to mark a task as done. </li>
+            <li>Enter <span class="kw">Regenerate</span>, <span class="kw">Regenerate- Day(s)</span>, or <span class="kw">Regenerate- Task1, Task2</span> to regenerate and shuffle the schedule</li>
+            <li>Enter <span class="kw">Done- Task name</span> (or <span class="kw">Done- Task name; Date/Day</span> for recurring tasks &amp; <span class="kw">Done- Sleep; yesterday</span>) to mark a task as done.</li>
+            <li>After marking a task done, reply with the actual duration (e.g. <span class="kw">45m</span>) or <span class="kw">later</span> to update your moving average.</li>
+            <li>Enter <span class="kw">Incomp- Task name; yes</span> (split &amp; reschedule remainder) or <span class="kw">Incomp- Task name; no</span> (continue now &amp; shift later tasks).</li>
+            <li>Enter <span class="kw">Split- Task name</span> to split a task into two parts, or <span class="kw">Drop- Task name</span> to drop it.</li>
+            <li>Clear data with- <span class="kw">Clear- Task name</span>, <span class="kw">Clear- tasks</span>, <span class="kw">Clear- recurring</span>, <span class="kw">Clear- unavail</span>, or <span class="kw">Reset-schedule</span>.</li>
           </ul>
         </div>
 
@@ -129,7 +139,7 @@
         </div>
       </div>
     </section>
-
+    
     <!-- 3. SIGN IN -->
     <section id="page-signin" class="page">
       <div class="oversized-stage">
