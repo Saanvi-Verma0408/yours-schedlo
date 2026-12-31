@@ -1595,11 +1595,22 @@ function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = false) {
   state.tasks = state.tasks.filter(t => !removedIds.has(t.id));
   state.schedule = state.schedule.filter(s => !removedIds.has(s.taskId));
 
+  const expandedEverydayDates = (() => {
+    if (isRecurring || !newDays.length || deadlineMeta?.date) return Array.from(pinnedDates);
+    const out = new Set(pinnedDates);
+    for (let i = 0; i < 14; i++) {
+      const iso = localDateISO(i);
+      const dow = dayKeys[new Date(`${iso}T00:00:00`).getDay()];
+      if (newDays.includes(dow)) out.add(iso);
+    }
+    return Array.from(out);
+  })();
+
   const task = {
     id: taskId,
     title,
     isRecurring: Boolean(isRecurring),
-    targetDates: isRecurring ? [] : Array.from(pinnedDates),
+    targetDates: isRecurring ? [] : expandedEverydayDates,
     targetDays: newDays,
     preferredStart: preferredRange ? preferredRange.start : null,
     preferredEnd: preferredRange ? preferredRange.end : null,
@@ -2434,31 +2445,45 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       }
     }
 
+    const overlapsSleepWindow = (d, startMin, endMin) => {
+      if (isRecurringDoneOnDate('sleep', d)) return false;
+      const win = getSleepWindowForDate(d);
+      const wStart = win.start;
+      const wEnd = win.end;
+      if (wEnd <= 24 * 60) return startMin < wEnd && endMin > wStart;
+      return (startMin < 24 * 60 && endMin > wStart) || (startMin < (wEnd - 24 * 60) && endMin > 0);
+    };
+
+    const tryFindSlot = (startFrom, ceiling, respectSleep) => {
+      let probe = Math.max(startFrom, todayFloor);
+      while (probe + task.estimatedMinutes <= ceiling) {
+        const endProbe = probe + task.estimatedMinutes;
+        if (
+          !isUnavailableSlot(dateStr, probe, endProbe) &&
+          !overlapsExisting(dateStr, probe, endProbe) &&
+          (!respectSleep || !overlapsSleepWindow(dateStr, probe, endProbe))
+        ) {
+          return { start: probe, end: endProbe };
+        }
+        probe += 10;
+      }
+      return null;
+    };
+
     const jumpOffset = (reshuffleTaskIds && reshuffleTaskIds.has(task.id))
       ? ((state.shuffleSeed || 1) * 80) % 480
       : 0;
-    let cursor = Math.max((cursorsByDate.get(dateStr) ?? baseCursor) + jumpOffset, todayFloor);
-    while (
-      cursor + task.estimatedMinutes <= activeSpan[1] - freeBufferMin &&
-      (isUnavailableSlot(dateStr, cursor, cursor + task.estimatedMinutes) ||
-        overlapsExisting(dateStr, cursor, cursor + task.estimatedMinutes))
-    ) {
-      cursor += 10;
-    }
-    if (cursor + task.estimatedMinutes > activeSpan[1] - freeBufferMin) {
-      cursor = Math.max(cursorsByDate.get(dateStr) ?? baseCursor, todayFloor);
-      while (
-        cursor + task.estimatedMinutes <= activeSpan[1] - freeBufferMin &&
-        (isUnavailableSlot(dateStr, cursor, cursor + task.estimatedMinutes) ||
-          overlapsExisting(dateStr, cursor, cursor + task.estimatedMinutes))
-      ) {
-        cursor += 10;
-      }
-      if (cursor + task.estimatedMinutes > activeSpan[1] - freeBufferMin) return false;
-    }
 
-    pushSlot(task, dateStr, cursor, cursor + task.estimatedMinutes, false, Boolean(task.isRecurring));
-    cursorsByDate.set(dateStr, cursor + task.estimatedMinutes + 10);
+    const slot =
+      tryFindSlot((cursorsByDate.get(dateStr) ?? baseCursor) + jumpOffset, activeSpan[1] - freeBufferMin, true) ||
+      tryFindSlot(activeSpan[0], activeSpan[1] - freeBufferMin, true) ||
+      tryFindSlot(activeSpan[0], activeSpan[1], true) ||
+      tryFindSlot(0, 24 * 60, true);
+
+    if (!slot) return false;
+
+    pushSlot(task, dateStr, slot.start, slot.end, false, Boolean(task.isRecurring));
+    cursorsByDate.set(dateStr, slot.end + 10);
     return true;
   };
 
