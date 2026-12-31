@@ -79,6 +79,7 @@ if (!state.profile.sleepOverridesByDay || typeof state.profile.sleepOverridesByD
 }
 
 let pendingActualTaskId = null;
+let pendingUnavailableOverride = null; // { text, isRecurring, feedId }
 let focusTimer = null;
 let siteElapsedSeconds = 0;
 let handlingAuthSession = false;
@@ -1052,8 +1053,46 @@ function handleIncompleteCommand(rawBody, feedId) {
   );
 }
 
-function runTaskCommand(text, isRecurring, feedId) {
+function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = false) {
   const trimmed = text.trim();
+
+  // Resolve pending yes/no for placing a task inside unavailable time
+  if (pendingUnavailableOverride && !bypassUnavailable) {
+    const ans = trimmed.toLowerCase();
+    const pending = pendingUnavailableOverride;
+    pendingUnavailableOverride = null;
+    if (ans === 'yes' || ans === 'y') {
+      runTaskCommand(pending.text, pending.isRecurring, pending.feedId, true);
+    } else {
+      appendBubble(feedId, 'Okay, skipped adding that task during unavailable time.', 'left');
+    }
+    return;
+  }
+
+  // Handle explicit prefix: unavail- days; times  (or unavailable- / unavail: / unavailable:)
+  const unavailPrefixMatch = trimmed.match(/^unavail(?:able)?\s*[:\-]\s*(.+)$/i);
+  if (unavailPrefixMatch) {
+    const bodyParts = unavailPrefixMatch[1].split(';').map(s => s.trim()).filter(Boolean);
+    const whenTokens = parseScheduleTokens(bodyParts[0] || '');
+    const ranges = parseTimeRangesToMinutes(bodyParts[1] || '');
+    if (!ranges.length || (!whenTokens.days.size && !whenTokens.dates.size)) {
+      appendBubble(feedId, 'Usage: unavail- mon, wed, fri; 19:15-19:35', 'left');
+      return;
+    }
+    for (const r of ranges) {
+      state.profile.unavailable.push({
+        days: Array.from(whenTokens.days),
+        dates: Array.from(whenTokens.dates),
+        start: r.start,
+        end: r.end,
+        label: trimmed
+      });
+    }
+    saveState(true);
+    generateSchedule({ preserveExisting: false });
+    appendBubble(feedId, `Saved unavailable time (${bodyParts[1]}) for ${bodyParts[0]}. It won't show up as a task.`, 'left');
+    return;
+  }
 
   // rn- task | 18:30- task | 01-05- task | 01-05, 18:30- task
   const pinned = parsePinnedPrefix(trimmed);
@@ -1441,7 +1480,6 @@ function runTaskCommand(text, isRecurring, feedId) {
   const whenTokens = parseScheduleTokens(parts[0] || '');
   const looksLikeUnavailable =
     parts.length >= 2 &&
-    !isExplicitTimeRangeToken(parts[1] || '') &&
     !parseRelativeAnchor(parts[1] || '') &&
     Boolean(range) &&
     (whenTokens.dates.size > 0 || whenTokens.days.size > 0) &&
@@ -1579,6 +1617,19 @@ function runTaskCommand(text, isRecurring, feedId) {
 
   if (!keywordMatch && !explicitDuration && !preferredRange && !isRecurring) {
     appendBubble(feedId, `No keyword preset for "${title}" — using ${learnedEst}m default. Reply with a duration to adjust.`, 'left');
+  }
+
+  if (!bypassUnavailable && preferredRange) {
+    const checkDate = Array.from(pinnedDates)[0] || localDateISO(0);
+    if (isUnavailableSlot(checkDate, preferredRange.start, preferredRange.end)) {
+      pendingUnavailableOverride = { text, isRecurring, feedId };
+      appendBubble(
+        feedId,
+        `Heads up: ${toHHMM(preferredRange.start)}–${toHHMM(preferredRange.end)} on ${checkDate} is marked unavailable. Add "${title}" anyway? (yes/no)`,
+        'left'
+      );
+      return;
+    }
   }
 
   state.tasks.push(task);
