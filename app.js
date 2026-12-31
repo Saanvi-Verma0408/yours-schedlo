@@ -1173,24 +1173,6 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
       return !s.isSleep;
     });
 
-    // Put Part 2 / sibling remainder right after Part 1 (when it doesn't collide with sleep)
-    const part2Target = remainderTask || siblingParts[0] || null;
-    if (part2Target) {
-      const p2Dur = Math.max(10, part2Target.estimatedMinutes || 30);
-      const p2Start = Math.min(24 * 60 - p2Dur, chosenEnd + 10);
-      const sleepWin = getSleepWindowForDate(pinned.date);
-      const hitsSleep = !isRecurringDoneOnDate('sleep', pinned.date) && p2Start < sleepWin.end && (p2Start + p2Dur) > sleepWin.start;
-      if (!hitsSleep) {
-        state.schedule = state.schedule.filter(s => s.taskId !== part2Target.id);
-        state.pinnedStartByTaskDate[`${part2Target.id}::${pinned.date}`] = {
-          startMin: p2Start,
-          endMin: p2Start + p2Dur
-        };
-        part2Target.targetDates = [pinned.date];
-        part2Target.deferredAfterOthers = false;
-      }
-    }
-
     const sleepWin = getSleepWindowForDate(pinned.date);
     const inOrAtSleep =
       pinned.label === 'now' &&
@@ -1199,12 +1181,36 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
       chosenEnd >= sleepWin.start - 60;
 
     if (inOrAtSleep) {
+      const remainingBeforeEnd = sleepWin.end - chosenEnd;
+      const sleepDurForNow = remainingBeforeEnd >= 60 ? remainingBeforeEnd : sleepWin.duration;
       state.pinnedSleepByDate = state.pinnedSleepByDate || {};
       state.pinnedSleepByDate[pinned.date] = {
         startMin: chosenEnd,
-        durationMin: sleepWin.duration
+        durationMin: sleepDurForNow,
+        noTrim: true
       };
+      // Drop any unpinned sibling parts from today's schedule so nothing gets shoved after rn-
+      if (siblingIds.size) {
+        state.schedule = state.schedule.filter(s => !(s.date === pinned.date && siblingIds.has(s.taskId)));
+      }
       state.schedule = state.schedule.filter(s => !(s.isSleep && s.date === pinned.date));
+    } else {
+      // Put Part 2 / sibling remainder right after Part 1 (when it doesn't collide with sleep)
+      const part2Target = remainderTask || siblingParts[0] || null;
+      if (part2Target) {
+        const p2Dur = Math.max(10, part2Target.estimatedMinutes || 30);
+        const p2Start = Math.min(24 * 60 - p2Dur, chosenEnd + 10);
+        const hitsSleep = !isRecurringDoneOnDate('sleep', pinned.date) && p2Start < sleepWin.end && (p2Start + p2Dur) > sleepWin.start;
+        if (!hitsSleep) {
+          state.schedule = state.schedule.filter(s => s.taskId !== part2Target.id);
+          state.pinnedStartByTaskDate[`${part2Target.id}::${pinned.date}`] = {
+            startMin: p2Start,
+            endMin: p2Start + p2Dur
+          };
+          part2Target.targetDates = [pinned.date];
+          part2Target.deferredAfterOthers = false;
+        }
+      }
     }
 
     saveState(true);
@@ -1886,7 +1892,7 @@ function appendAutoSleepSlots(slots, taskDatesSet) {
 
     if (pinnedSleep) {
       delete state.pinnedSleepByDate[dateStr];
-      if (!canFitAt(chosenStart, chosenDur)) {
+      if (!pinnedSleep.noTrim && !canFitAt(chosenStart, chosenDur)) {
         const minSleepDur = Math.max(180, chosenDur - MAX_SLEEP_OVERRIDE_MIN);
         for (let d = chosenDur - 10; d >= minSleepDur; d -= 10) {
           if (canFitAt(chosenStart, d)) {
