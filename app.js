@@ -478,8 +478,7 @@ function expandCadenceDates(cadence, startDateStr = localDateISO(0)) {
       cur.setFullYear(cur.getFullYear() + cadence.stepNum);
     } else if (cadence.intervalUnit === 'week') {
       for (let c = 0; c < cadence.count; c++) {
-        const offset = c * Math.max(1, Math.floor(7 / cadence.count));
-        addDate(new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + offset));
+        addDate(new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + c));
       }
       cur.setDate(cur.getDate() + cadence.stepNum * 7);
     } else {
@@ -1665,8 +1664,9 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
   const slotNote = preferredRange
     ? `, slot: ${toHHMM(preferredRange.start)}–${toHHMM(preferredRange.end)}`
     : (relativeAnchor ? `, ${relativeAnchor.relation} "${relativeAnchor.targetTitle}"` : '');
+  const cadenceCount = deadlineMeta?.dates?.length || pinnedDates.size;
   const cadenceNote = deadlineMeta?.cadence
-    ? ` across ${pinnedDates.size} date(s)`
+    ? ` across ${cadenceCount} date(s)`
     : '';
   appendBubble(feedId, `${verb} "${title}" (${learnedEst}m${slotNote}${cadenceNote}, split: ${splittability})${note}.`, 'left');
 }
