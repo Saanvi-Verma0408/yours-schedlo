@@ -1466,6 +1466,52 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
       return;
     }
 
+    const partMatch = rawBody.match(/^(.+?)\s*\((\d+)\s*\/\s*(\d+)\)\s*$/i);
+    if (partMatch) {
+      const baseQ = partMatch[1].trim().toLowerCase();
+      const partNum = Number(partMatch[2]);
+      const totalParts = Number(partMatch[3]);
+      const targetSlotIdx = state.schedule.findIndex(s => {
+        if (s.isSleep) return false;
+        const t = (s.title || '').toLowerCase();
+        return t.includes(baseQ) && (t.includes(`(${partNum}/${totalParts})`) || s.segmentIndex === partNum - 1);
+      });
+
+      if (targetSlotIdx >= 0) {
+        const targetSlot = state.schedule[targetSlotIdx];
+        archiveCompletedSlot(targetSlot);
+        state.schedule.splice(targetSlotIdx, 1);
+
+        const remainingParts = state.schedule.filter(s =>
+          !s.isSleep && s.taskId && s.taskId === targetSlot.taskId
+        );
+        const isFinalPart = partNum >= totalParts || remainingParts.length === 0;
+
+        if (isFinalPart && targetSlot.taskId) {
+          const parentTask = state.tasks.find(t => t.id === targetSlot.taskId);
+          if (parentTask) {
+            parentTask.status = 'done';
+            parentTask.deferredAfterOthers = false;
+          }
+          otherTasksCompletedSinceMiss += 1;
+        }
+
+        saveState(true);
+        syncCompletedSlotsToGCalIfConnected();
+        renderProfileHub();
+        renderScheduleLedger();
+        pushAllToCloud();
+        appendBubble(
+          feedId,
+          isFinalPart
+            ? `Marked "${targetSlot.title}" as done — all ${totalParts} parts complete.`
+            : `Marked "${targetSlot.title}" as done; keeping remaining part(s) pending.`,
+          'left'
+        );
+        return;
+      }
+    }
+
     const matched = state.tasks.filter(t => t.status === 'pending' && t.title.toLowerCase().includes(query));
     const matchedIds = new Set(matched.map(m => m.id));
     const matchedSlots = state.schedule.filter(s => matchedIds.has(s.taskId));
@@ -2539,7 +2585,7 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
         const dur = task.estimatedMinutes;
         const targetDate = anchorSlot.date || dateStr;
         if (task.relativeAnchor.relation === 'after') {
-          const minAfter = anchorSlot.end + 10;
+          const minAfter = anchorSlot.end + 30;
           let cursor = Math.max(cursorsByDate.get(dateStr) ?? baseCursor, minAfter, targetDate === todayISO ? nowFloor : 0);
           const limit = Math.max(activeSpan[1] - freeBufferMin, cursor + dur);
           while (
