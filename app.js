@@ -1101,46 +1101,66 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
   const pinned = parsePinnedPrefix(trimmed);
   if (pinned) {
     const q = pinned.query.toLowerCase();
-    const task = state.tasks.find(t => t.status === 'pending' && t.title.toLowerCase().includes(q));
-    if (!task) {
+    const stripParts = s => s.replace(/\s*\((?:part\s*\d+|contd\.|\d+\/\d+)\)\s*$/i, '').trim().toLowerCase();
+    const primary = state.tasks.find(t => t.status === 'pending' && t.title.toLowerCase().includes(q));
+    if (!primary) {
       appendBubble(feedId, `No pending task matched "${pinned.query}".`, 'left');
       return;
     }
 
-    const dur = Math.max(10, task.estimatedMinutes || 30);
-    const affectedDates = new Set([pinned.date]);
-    state.schedule.filter(s => s.taskId === task.id).forEach(s => affectedDates.add(s.date));
-    state.schedule = state.schedule.filter(s => s.taskId !== task.id);
+    const baseKey = stripParts(primary.title);
+    const matchingTasks = state.tasks.filter(t =>
+      t.status === 'pending' && (t.id === primary.id || (baseKey && stripParts(t.title) === baseKey))
+    );
+    const matchingIds = new Set(matchingTasks.map(t => t.id));
 
-    // Clear old pins for this task, then lock the requested date (and optional start time)
-    for (const k of Object.keys(state.pinnedStartByTaskDate)) {
-      if (k.startsWith(`${task.id}::`)) delete state.pinnedStartByTaskDate[k];
+    const totalDur = matchingTasks.reduce((sum, t) => sum + Math.max(10, t.estimatedMinutes || 30), 0);
+    const affectedDates = new Set([pinned.date]);
+    state.schedule.filter(s => matchingIds.has(s.taskId)).forEach(s => affectedDates.add(s.date));
+
+    // Remove ALL existing slots for all parts so it's a pure move, never a copy
+    state.schedule = state.schedule.filter(s => !matchingIds.has(s.taskId));
+
+    // Clear old pins for all parts, then pin only the combined move onto the requested date/time
+    for (const id of matchingIds) {
+      for (const k of Object.keys(state.pinnedStartByTaskDate)) {
+        if (k.startsWith(`${id}::`)) delete state.pinnedStartByTaskDate[k];
+      }
     }
 
     const chosenStart = typeof pinned.startMin === 'number'
-      ? Math.min(24 * 60 - dur, pinned.startMin)
+      ? Math.min(24 * 60 - totalDur, pinned.startMin)
       : getActiveDaySpan()[0];
 
-    state.pinnedStartByTaskDate[`${task.id}::${pinned.date}`] = {
-      startMin: chosenStart,
-      endMin: chosenStart + dur
-    };
-    task.targetDates = [pinned.date];
+    let cursor = chosenStart;
+    matchingTasks.forEach((t, idx) => {
+      const partDur = Math.max(10, t.estimatedMinutes || 30);
+      const partStart = Math.min(24 * 60 - partDur, cursor);
+      state.pinnedStartByTaskDate[`${t.id}::${pinned.date}`] = {
+        startMin: partStart,
+        endMin: partStart + partDur
+      };
+      t.targetDates = [pinned.date];
+      if (idx > 0) t.deferredAfterOthers = false;
+      cursor = partStart + partDur;
+    });
 
-    // Evict conflicting non-sleep/non-anchor slots at that exact window so the task actually moves there
+    // Evict conflicting non-sleep/non-anchor slots across the full moved span
     state.schedule = state.schedule.filter(s => {
       if (s.date !== pinned.date || s.isSleep || s.isRecurringAnchor) return true;
       const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
       const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
-      return !(chosenStart < sEnd && (chosenStart + dur) > sStart);
+      return !(chosenStart < sEnd && (chosenStart + totalDur) > sStart);
     });
 
     saveState(true);
     generateSchedule({ targetDatesSet: affectedDates, preserveExisting: true });
     renderProfileHub();
-    appendBubble(feedId, `Moved "${task.title}" to ${pinned.date} ${toHHMM(chosenStart)}–${toHHMM(chosenStart + dur)}.`, 'left');
+    const label = matchingTasks.length > 1 ? `${baseKey} (all ${matchingTasks.length} parts)` : primary.title;
+    appendBubble(feedId, `Moved "${label}" to ${pinned.date} ${toHHMM(chosenStart)}–${toHHMM(chosenStart + totalDur)}.`, 'left');
     return;
   }
+
 
   const incompMatch = trimmed.match(/^incomp\s*-\s*(.+)$/i);
   if (incompMatch) {
