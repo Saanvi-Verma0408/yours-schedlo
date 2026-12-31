@@ -1161,6 +1161,7 @@ function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = false) {
       state.tasks = state.tasks.filter(t => !t.isRecurring);
       state.schedule = state.schedule.filter(s => !removedIds.has(s.taskId) && !s.isRecurringAnchor);
       state.completedRecurringByDate = {};
+      state.clearedRecurringKeys = [];
       saveState(true);
       generateSchedule({ preserveExisting: false });
       renderProfileHub();
@@ -1588,7 +1589,10 @@ function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = false) {
 
   const taskId = existingTask ? existingTask.id : crypto.randomUUID();
   state.clearedTaskIds = state.clearedTaskIds.filter(id => id !== taskId && !removedIds.has(id));
-
+  if (isRecurring) {
+    const titlePrefix = `${title.toLowerCase()}::`;
+    state.clearedRecurringKeys = state.clearedRecurringKeys.filter(k => !k.startsWith(titlePrefix));
+  }
   state.tasks = state.tasks.filter(t => !removedIds.has(t.id));
   state.schedule = state.schedule.filter(s => !removedIds.has(s.taskId));
 
@@ -2976,7 +2980,9 @@ async function pullCloudState(forceReplace = false) {
       const metaEntry = p.extra_free_hours.find(b => b && b.__schedlo_meta);
       if (metaEntry) {
         if (metaEntry.completedRecurringByDate) state.completedRecurringByDate = metaEntry.completedRecurringByDate;
-        if (Array.isArray(metaEntry.clearedRecurringKeys)) state.clearedRecurringKeys = metaEntry.clearedRecurringKeys;
+        if (Array.isArray(metaEntry.clearedRecurringKeys) && !state.clearedRecurringKeys.length) {
+          state.clearedRecurringKeys = metaEntry.clearedRecurringKeys;
+        }
         if (metaEntry.pinnedStartByTaskDate) state.pinnedStartByTaskDate = metaEntry.pinnedStartByTaskDate;
       }
       const cleanBlocks = p.extra_free_hours.filter(b => !b || !b.__schedlo_meta);
