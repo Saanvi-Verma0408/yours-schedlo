@@ -1538,11 +1538,13 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
   const deadlineMeta = parseDeadlineValue(rawDeadlinePart);
   const deadline = deadlineMeta ? deadlineMeta.raw : null;
 
+  const isCadenceTask = Boolean(deadlineMeta?.cadence);
   const explicitDuration =
-    parseDurationMinutes(rawDeadlinePart || '') ||
-    parseDurationMinutes(parts[2] || '') ||
     parseDurationMinutes(parts[1] || '') ||
+    parseDurationMinutes(parts[2] || '') ||
+    (!isCadenceTask ? parseDurationMinutes(rawDeadlinePart || '') : null) ||
     null;
+
   const keywordMatch = title.toLowerCase().match(
     /\b(email|mail|reply|call|meeting|meet|phy|chem|bio|histo|eco|pol|geo|ger|eng|math|it|study|read|essay|report|lab|code|debug|gym|workout|clean|revise|walk)\b/
   );
@@ -1561,8 +1563,12 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
   }
 
   const pinnedDates = new Set(taskWhen.dates);
-  if (deadlineMeta?.dates?.length && !isRecurring) {
-    for (const d of deadlineMeta.dates) pinnedDates.add(d);
+  if (isCadenceTask && Array.isArray(deadlineMeta.dates)) {
+    // Only keep upcoming cadence dates inside the 14-day view so the grid isn't flooded
+    const horizonMax = localDateISO(13);
+    for (const d of deadlineMeta.dates) {
+      if (d <= horizonMax) pinnedDates.add(d);
+    }
   } else if (deadlineMeta?.date && !isRecurring) {
     pinnedDates.add(deadlineMeta.date);
   }
@@ -1595,7 +1601,7 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
   state.schedule = state.schedule.filter(s => !removedIds.has(s.taskId));
 
   const expandedEverydayDates = (() => {
-    if (isRecurring || !newDays.length || deadlineMeta?.date) return Array.from(pinnedDates);
+    if (isRecurring || isCadenceTask || !newDays.length || deadlineMeta?.date) return Array.from(pinnedDates);
     const out = new Set(pinnedDates);
     for (let i = 0; i < 14; i++) {
       const iso = localDateISO(i);
@@ -1609,11 +1615,7 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
     id: taskId,
     title,
     isRecurring: Boolean(isRecurring),
-    targetDates: isRecurring
-      ? []
-      : (deadlineMeta?.dates?.length
-          ? deadlineMeta.dates.slice(0, 14)
-          : expandedEverydayDates),
+    targetDates: isRecurring ? [] : expandedEverydayDates,
     targetDays: newDays,
     preferredStart: preferredRange ? preferredRange.start : null,
     preferredEnd: preferredRange ? preferredRange.end : null,
@@ -2127,8 +2129,9 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
 
   const scheduleDeadlineTaskStrictly = (task) => {
     const deadlineDate = task.deadlineMeta?.date || todayISO;
+    const horizonMax = localDateISO(13);
     const candidateDates = task.deadlineMeta?.cadence
-      ? (task.deadlineMeta.dates || [deadlineDate])
+      ? (task.deadlineMeta.dates || [deadlineDate]).filter(d => d >= todayISO && d <= horizonMax)
       : enumerateDatesInclusive(todayISO, deadlineDate, 120);
 
     const filteredDates = targetDatesSet
