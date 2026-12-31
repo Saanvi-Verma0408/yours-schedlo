@@ -1724,16 +1724,12 @@ function appendAutoSleepSlots(slots, taskDatesSet) {
       return !overlapsDay(cand, 24 * 60) && okNext;
     };
 
-    const taskInSleepWindow = overlapsDay(preferredStart, preferredEnd);
-    const pastSleepStartToday =
-      dateStr === todayISO &&
-      nowMin >= preferredStart &&
-      nowMin <= preferredEnd + MAX_SLEEP_OVERRIDE_MIN;
-
     let chosenStart = preferredStart;
     let chosenDur = sleepDur;
 
-    if (taskInSleepWindow && pastSleepStartToday) {
+    // Only move sleep if it actually overlaps a scheduled task
+    const taskInSleepWindow = overlapsDay(preferredStart, preferredEnd);
+    if (taskInSleepWindow && dateStr === todayISO && nowMin >= preferredStart && nowMin <= preferredEnd + MAX_SLEEP_OVERRIDE_MIN) {
       const lastTaskEnd = Math.max(
         ...daySlots.map(s => (typeof s.endMin === 'number' ? s.endMin : toMin(s.end)))
       ) % (24 * 60);
@@ -2066,13 +2062,34 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       ? ((state.shuffleSeed || 1) * 70) % 480
       : 0;
 
-    for (const d of filteredDates) {
+    const minutesOnDate = d => slots
+      .filter(s => s.date === d && !s.isSleep && !s.isBreak)
+      .reduce((sum, s) => sum + ((s.endMin ?? toMin(s.end)) - (s.startMin ?? toMin(s.start))), 0);
+
+    const spreadDates = filteredDates.slice().sort((a, b) => {
+      const diff = minutesOnDate(a) - minutesOnDate(b);
+      return diff !== 0 ? diff : a.localeCompare(b);
+    });
+
+    // Pass 1: Spread across available days within normal ceiling + buffer
+    for (const d of spreadDates) {
       const ceil = Math.min(activeSpan[1] - freeBufferMin, dayCeiling(d));
       const startFrom = activeSpan[0] + jumpOffset;
       const found = findEarliestSlotInRange(d, startFrom, dur, ceil, false)
         || findEarliestSlotInRange(d, activeSpan[0], dur, ceil, false);
       if (found) {
         pushSlot(task, d, found.start, found.end, false, false);
+        return;
+      }
+    }
+
+    // Pass 2: No room under normal buffers -> relax buffer & use full activeSpan
+    for (const d of spreadDates) {
+      const ceil = Math.max(activeSpan[1], dayCeiling(d));
+      const found = findEarliestSlotInRange(d, activeSpan[0], dur, ceil, true)
+        || findEarliestSlotInRange(d, 0, dur, 24 * 60, true);
+      if (found) {
+        pushSlot(task, d, found.start, found.end, false, true);
         return;
       }
     }
@@ -2325,46 +2342,10 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
   const taskDates = new Set(slots.filter(s => !s.isSleep).map(s => s.date));
   appendAutoSleepSlots(slots, taskDates);
 
-  const withBreaks = [];
-  const sortedTaskSlots = slots
-    .filter(s => !s.isSleep)
+  const withBreaks = slots
+    .filter(s => !s.isSleep && !s.isBreak)
     .sort((a, b) => (a.date === b.date ? (a.startMin ?? toMin(a.start)) - (b.startMin ?? toMin(b.start)) : a.date.localeCompare(b.date)));
 
-  for (let i = 0; i < sortedTaskSlots.length; i++) {
-    const cur = sortedTaskSlots[i];
-    withBreaks.push(cur);
-    const next = sortedTaskSlots[i + 1];
-    if (next && next.date === cur.date) {
-      const curEnd = typeof cur.endMin === 'number' ? cur.endMin : toMin(cur.end);
-      const nextStart = typeof next.startMin === 'number' ? next.startMin : toMin(next.start);
-      const gap = nextStart - curEnd;
-      if (gap >= 10 && gap <= 20 && (cur.endMin ?? toMin(cur.end)) >= 0) {
-        // Gap already exists; add explicit break only when adjacent (gap === 0) and room exists
-      }
-      const overlapsSleep = slots.some(s => {
-        if (!s.isSleep || s.date !== cur.date) return false;
-        const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
-        const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
-        return curEnd < sEnd && (curEnd + 10) > sStart;
-      });
-      if (gap === 0 && curEnd + 10 <= 24 * 60 && !isUnavailableSlot(cur.date, curEnd, curEnd + 10) && !overlapsSleep) {
-        withBreaks.push({
-          taskId: null,
-          title: 'Break',
-          date: cur.date,
-          startMin: curEnd,
-          endMin: curEnd + 10,
-          start: toHHMM(curEnd),
-          end: toHHMM(curEnd + 10),
-          deadline: 'None',
-          deadlineMeta: null,
-          deadlineMissed: false,
-          isBreak: true,
-          isSleep: false
-        });
-      }
-    }
-  }
   const sleepOnlySlots = slots.filter(s => s.isSleep);
   slots.length = 0;
   slots.push(...withBreaks, ...sleepOnlySlots);
