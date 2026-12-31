@@ -1763,7 +1763,7 @@ function appendAutoSleepSlots(slots, taskDatesSet) {
     const canFitAt = (cand, dur = sleepDur) => {
       const candEnd = cand + dur;
       if (candEnd <= 24 * 60) {
-        return !overlapsDay(cand, candEnd);
+        return !overlapsDay(cand, candEnd) && !isUnavailableSlot(dateStr, cand, candEnd);
       }
       const part2End = candEnd - 24 * 60;
       const nextDate = addDaysISO(dateStr, 1);
@@ -1772,7 +1772,10 @@ function appendAutoSleepSlots(slots, taskDatesSet) {
         const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
         return 0 < sStart && part2End > sStart;
       });
-      return !overlapsDay(cand, 24 * 60) && okNext;
+      return !overlapsDay(cand, 24 * 60)
+        && !isUnavailableSlot(dateStr, cand, 24 * 60)
+        && okNext
+        && !isUnavailableSlot(nextDate, 0, part2End);
     };
 
     let chosenStart = preferredStart;
@@ -1791,7 +1794,7 @@ function appendAutoSleepSlots(slots, taskDatesSet) {
 
     if (!canFitAt(chosenStart, chosenDur)) {
       const candidates = [];
-      for (let offset = 10; offset <= 720; offset += 10) {
+      for (let offset = 10; offset <= 60; offset += 10) {
         candidates.push((preferredStart + offset) % (24 * 60));
         candidates.push((preferredStart - offset + 24 * 60) % (24 * 60));
       }
@@ -1817,7 +1820,7 @@ function appendAutoSleepSlots(slots, taskDatesSet) {
           if (shifted) break;
         }
       }
-      if (!shifted) continue;
+      if (!shifted || chosenDur < 60) continue;
     }
 
     const totalEnd = chosenStart + chosenDur;
@@ -2107,6 +2110,30 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     }
 
     const dayCeiling = d => (d === deadlineDate && effMins != null) ? effMins : 24 * 60;
+    const overlapsSleepWindow = (d, startMin, endMin) => {
+      if (isRecurringDoneOnDate('sleep', d)) return false;
+      const win = getSleepWindowForDate(d);
+      const wStart = win.start;
+      const wEnd = win.end;
+      if (wEnd <= 24 * 60) return startMin < wEnd && endMin > wStart;
+      return (startMin < 24 * 60 && endMin > wStart) || (startMin < (wEnd - 24 * 60) && endMin > 0);
+    };
+    const findFreeOutsideSleep = (d, searchStart, ceil) => {
+      const floor = d === todayISO ? Math.max(searchStart, nowFloor) : searchStart;
+      let probe = floor;
+      while (probe + dur <= ceil) {
+        const probeEnd = probe + dur;
+        if (
+          !isUnavailableSlot(d, probe, probeEnd) &&
+          !overlapsExisting(d, probe, probeEnd) &&
+          !overlapsSleepWindow(d, probe, probeEnd)
+        ) {
+          return { start: probe, end: probeEnd };
+        }
+        probe += 10;
+      }
+      return null;
+    };
 
     // If explicitly targeted by regenerate- taskName, jump start cursor using shuffleSeed
     const jumpOffset = (reshuffleTaskIds && reshuffleTaskIds.has(task.id))
@@ -2122,12 +2149,12 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       return diff !== 0 ? diff : a.localeCompare(b);
     });
 
-    // Pass 1: Spread across available days within normal ceiling + buffer
+    // Pass 1: Spread across available days within normal ceiling + buffer (outside sleep)
     for (const d of spreadDates) {
       const ceil = Math.min(activeSpan[1] - freeBufferMin, dayCeiling(d));
       const startFrom = activeSpan[0] + jumpOffset;
-      const found = findEarliestSlotInRange(d, startFrom, dur, ceil, false)
-        || findEarliestSlotInRange(d, activeSpan[0], dur, ceil, false);
+      const found = findFreeOutsideSleep(d, startFrom, ceil)
+        || findFreeOutsideSleep(d, activeSpan[0], ceil);
       if (found) {
         pushSlot(task, d, found.start, found.end, false, false);
         return;
