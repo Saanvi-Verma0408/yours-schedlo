@@ -1109,6 +1109,35 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
       pendingMatches[0];
 
     if (!primary) {
+      if (q === 'sleep') {
+      const dur = Math.max(60, getSleepWindowForDate(pinned.date).duration || 420);
+      const chosenStart = typeof pinned.startMin === 'number'
+        ? Math.min(24 * 60 - 60, pinned.startMin)
+        : getSleepWindowForDate(pinned.date).start;
+      const dayKeys = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+      const dowKey = dayKeys[new Date(`${pinned.date}T00:00:00`).getDay()];
+      const overrides = state.profile.sleepOverridesByDay || (state.profile.sleepOverridesByDay = {});
+
+      overrides[dowKey] = {
+        ...(overrides[dowKey] || {}),
+        start: chosenStart,
+        end: chosenStart + dur,
+        minutes: dur
+      };
+      if (pinned.label === 'now') {
+        state.profile.sleepStart = toHHMM(chosenStart);
+        state.profile.sleepEnd = toHHMM(chosenStart + dur);
+      }
+      delete state.pinnedSleepByDate?.[pinned.date];
+      state.schedule = state.schedule.filter(s => !(s.date === pinned.date && s.isSleep));
+
+      const affectedDates = new Set([pinned.date]);
+      saveState(true);
+      generateSchedule({ targetDatesSet: affectedDates, preserveExisting: true });
+      renderProfileHub();
+      appendBubble(feedId, `Moved Sleep on ${pinned.date} to ${toHHMM(chosenStart)}–${toHHMM(chosenStart + dur)}.`, 'left');
+      return;
+    }
       appendBubble(feedId, `No pending task matched "${pinned.query}".`, 'left');
       return;
     }
@@ -2359,8 +2388,9 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
           }
         } else if (task.relativeAnchor.relation === 'after') {
           const limit = (targetDate === deadlineDate && effMins != null) ? effMins : 24 * 60;
-          const minAfter = anchorSlot.end + 10;
-          const found = findEarliestSlotInRange(targetDate, minAfter, dur, limit, false);
+          const minAfter = anchorSlot.end + 30;
+          const found = findEarliestSlotInRange(targetDate, minAfter, dur, limit, false)
+            || findEarliestSlotInRange(targetDate, anchorSlot.end + 10, dur, limit, false);
           if (found) {
             pushSlot(task, targetDate, found.start, found.end, false, false);
             return;
