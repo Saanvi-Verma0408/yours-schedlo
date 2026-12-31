@@ -1059,13 +1059,17 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
   if (pendingUnavailableOverride && !bypassUnavailable) {
     const ans = trimmed.toLowerCase();
     const pending = pendingUnavailableOverride;
-    pendingUnavailableOverride = null;
     if (ans === 'yes' || ans === 'y') {
+      pendingUnavailableOverride = null;
       await runTaskCommand(pending.text, pending.isRecurring, pending.feedId, true);
-    } else {
-      appendBubble(feedId, 'Okay, skipped adding that task during unavailable time.', 'left');
+      return;
     }
-    return;
+    if (ans === 'no' || ans === 'n') {
+      pendingUnavailableOverride = null;
+      appendBubble(feedId, 'Okay, skipped adding that task during unavailable time.', 'left');
+      return;
+    }
+    pendingUnavailableOverride = null;
   }
 
   // Handle explicit prefix: unavail- days; times  (or unavailable- / unavail: / unavailable:)
@@ -1544,7 +1548,6 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
     parseDurationMinutes(parts[2] || '') ||
     (!isCadenceTask ? parseDurationMinutes(rawDeadlinePart || '') : null) ||
     null;
-
   const keywordMatch = title.toLowerCase().match(
     /\b(email|mail|reply|call|meeting|meet|phy|chem|bio|histo|eco|pol|geo|ger|eng|math|it|study|read|essay|report|lab|code|debug|gym|workout|clean|revise|walk)\b/
   );
@@ -1564,7 +1567,6 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
 
   const pinnedDates = new Set(taskWhen.dates);
   if (isCadenceTask && Array.isArray(deadlineMeta.dates)) {
-    // Only keep upcoming cadence dates inside the 14-day view so the grid isn't flooded
     const horizonMax = localDateISO(13);
     for (const d of deadlineMeta.dates) {
       if (d <= horizonMax) pinnedDates.add(d);
@@ -1715,16 +1717,20 @@ async function sendChat(channel) {
   const trailingRegen = /;\s*regenerate\s*$/i.test(raw);
   const precedingCommand = trailingRegen ? raw.replace(/;\s*regenerate\s*$/i, '').trim() : raw;
 
-  if (precedingCommand) {
-    await runTaskCommand(precedingCommand, cfg.recurring, cfg.feed);
+  try {
+    if (precedingCommand) {
+      await runTaskCommand(precedingCommand, cfg.recurring, cfg.feed);
+    }
+    if (trailingRegen) {
+      state.shuffleSeed = (state.shuffleSeed || 1) + 1;
+      state.pinnedStartByTaskDate = {};
+      generateSchedule({ preserveExisting: false, shuffleFloating: true });
+      appendBubble(cfg.feed, 'Regenerated and shuffled non-recurring tasks.', 'left');
+    }
+  } catch (err) {
+    console.error('sendChat error:', err);
+    appendBubble(cfg.feed, `Error: ${err?.message || 'something broke while running that command.'}`, 'left');
   }
-  if (trailingRegen) {
-    state.shuffleSeed = (state.shuffleSeed || 1) + 1;
-    state.pinnedStartByTaskDate = {};
-    generateSchedule({ preserveExisting: false, shuffleFloating: true });
-    appendBubble(cfg.feed, 'Regenerated and shuffled non-recurring tasks.', 'left');
-  }
-}
 
 function startUrlLimitTimer(url, limitMin) {
   if (focusTimer) clearInterval(focusTimer);
@@ -2131,7 +2137,7 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     const deadlineDate = task.deadlineMeta?.date || todayISO;
     const horizonMax = localDateISO(13);
     const candidateDates = task.deadlineMeta?.cadence
-      ? (task.deadlineMeta.dates || [deadlineDate]).filter(d => d >= todayISO && d <= horizonMax)
+      ? (task.deadlineMeta.dates || []).filter(d => d >= todayISO && d <= horizonMax)
       : enumerateDatesInclusive(todayISO, deadlineDate, 120);
 
     const filteredDates = targetDatesSet
@@ -2356,6 +2362,9 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
 
     if (placedTaskDates.has(`${task.id}::${dateStr}`)) return true;
     if (task.isRecurring && isRecurringDoneOnDate(task.title, dateStr)) return true;
+    if (task.deadlineMeta?.cadence && Array.isArray(task.deadlineMeta.dates)) {
+      if (!task.deadlineMeta.dates.includes(dateStr)) return true;
+    }
 
     const todayFloor = dateStr === todayISO ? nowFloor : 0;
 
