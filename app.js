@@ -1101,65 +1101,104 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
   const pinned = parsePinnedPrefix(trimmed);
   if (pinned) {
     const q = pinned.query.toLowerCase();
-    const stripParts = s => s.replace(/\s*\((?:part\s*\d+|contd\.|\d+\/\d+)\)\s*$/i, '').trim().toLowerCase();
-    const primary = state.tasks.find(t => t.status === 'pending' && t.title.toLowerCase().includes(q));
+    const stripPartSuffix = s => s.replace(/\s*(?:\((?:part\s*\d+|contd\.|\d+\/\d+)\)|\(\d+\))\s*$/i, '').trim().toLowerCase();
+
+    const pendingMatches = state.tasks.filter(t => t.status === 'pending' && t.title.toLowerCase().includes(q));
+    const primary =
+      pendingMatches.find(t => /\bpart\s*1\b|\(1\)|\(1\//i.test(t.title)) ||
+      pendingMatches[0];
+
     if (!primary) {
       appendBubble(feedId, `No pending task matched "${pinned.query}".`, 'left');
       return;
     }
 
-    const baseKey = stripParts(primary.title);
-    const matchingTasks = state.tasks.filter(t =>
-      t.status === 'pending' && (t.id === primary.id || (baseKey && stripParts(t.title) === baseKey))
+    const baseKey = stripPartSuffix(primary.title);
+    const siblingParts = state.tasks.filter(t =>
+      t.status === 'pending' && t.id !== primary.id && baseKey && stripPartSuffix(t.title) === baseKey
     );
-    const matchingIds = new Set(matchingTasks.map(t => t.id));
+    const siblingIds = new Set(siblingParts.map(t => t.id));
 
-    const totalDur = matchingTasks.reduce((sum, t) => sum + Math.max(10, t.estimatedMinutes || 30), 0);
+    // Only move Part 1 (primary) to rn-; if it's splittable & >= 60m, split off Part 1 for rn- and keep Part 2 after
+    let moveTask = primary;
+    let remainderTask = null;
+    const isSplittable = primary.splittability === 'yes' && (primary.estimatedMinutes || 0) >= 60;
+    const alreadySplit = /\bpart\s*1\b|\(1\)|\(1\//i.test(primary.title) || siblingParts.length > 0;
+
+    if (isSplittable && !alreadySplit) {
+      const half = Math.max(15, Math.round(primary.estimatedMinutes / 2));
+      const rest = Math.max(15, primary.estimatedMinutes - half);
+      const idx = state.tasks.findIndex(t => t.id === primary.id);
+      moveTask = { ...primary, title: `${baseKey} (Part 1)`, estimatedMinutes: half, deferredAfterOthers: false };
+      remainderTask = { ...primary, id: crypto.randomUUID(), title: `${baseKey} (Part 2)`, estimatedMinutes: rest, deferredAfterOthers: false };
+      if (idx !== -1) state.tasks.splice(idx, 1, moveTask, remainderTask);
+    }
+
+    const dur = Math.max(10, moveTask.estimatedMinutes || 30);
     const affectedDates = new Set([pinned.date]);
-    state.schedule.filter(s => matchingIds.has(s.taskId)).forEach(s => affectedDates.add(s.date));
+    state.schedule
+      .filter(s => s.taskId === primary.id || s.taskId === moveTask.id || siblingIds.has(s.taskId))
+      .forEach(s => affectedDates.add(s.date));
 
-    // Remove ALL existing slots for all parts so it's a pure move, never a copy
-    state.schedule = state.schedule.filter(s => !matchingIds.has(s.taskId));
+    // Pure move for Part 1 (remove its old slots; do NOT wipe sibling Part 2's slots)
+    state.schedule = state.schedule.filter(s => s.taskId !== primary.id && s.taskId !== moveTask.id);
 
-    // Clear old pins for all parts, then pin only the combined move onto the requested date/time
-    for (const id of matchingIds) {
-      for (const k of Object.keys(state.pinnedStartByTaskDate)) {
-        if (k.startsWith(`${id}::`)) delete state.pinnedStartByTaskDate[k];
+    for (const k of Object.keys(state.pinnedStartByTaskDate)) {
+      if (k.startsWith(`${primary.id}::`) || k.startsWith(`${moveTask.id}::`)) {
+        delete state.pinnedStartByTaskDate[k];
       }
     }
 
     const chosenStart = typeof pinned.startMin === 'number'
-      ? Math.min(24 * 60 - totalDur, pinned.startMin)
+      ? Math.min(24 * 60 - dur, pinned.startMin)
       : getActiveDaySpan()[0];
+    const chosenEnd = chosenStart + dur;
 
-    let cursor = chosenStart;
-    matchingTasks.forEach((t, idx) => {
-      const partDur = Math.max(10, t.estimatedMinutes || 30);
-      const partStart = Math.min(24 * 60 - partDur, cursor);
-      state.pinnedStartByTaskDate[`${t.id}::${pinned.date}`] = {
-        startMin: partStart,
-        endMin: partStart + partDur
-      };
-      t.targetDates = [pinned.date];
-      if (idx > 0) t.deferredAfterOthers = false;
-      cursor = partStart + partDur;
-    });
+    state.pinnedStartByTaskDate[`${moveTask.id}::${pinned.date}`] = {
+      startMin: chosenStart,
+      endMin: chosenEnd
+    };
+    moveTask.targetDates = [pinned.date];
+    moveTask.deferredAfterOthers = false;
 
-    // Evict conflicting non-sleep/non-anchor slots across the full moved span
+    // Evict conflicting non-anchor slots at [chosenStart, chosenEnd), plus Sleep if rn- lands inside it
+    const isNowCommand = pinned.label === 'now';
     state.schedule = state.schedule.filter(s => {
-      if (s.date !== pinned.date || s.isSleep || s.isRecurringAnchor) return true;
+      if (s.date !== pinned.date) return true;
+      if (s.isRecurringAnchor) return true;
       const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
       const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
-      return !(chosenStart < sEnd && (chosenStart + totalDur) > sStart);
+      const overlaps = chosenStart < sEnd && chosenEnd > sStart;
+      if (!overlaps) return true;
+      return !s.isSleep;
     });
+
+    // Put Part 2 / sibling remainder right after Part 1 (when it doesn't collide with sleep)
+    const part2Target = remainderTask || siblingParts[0] || null;
+    if (part2Target) {
+      const p2Dur = Math.max(10, part2Target.estimatedMinutes || 30);
+      const p2Start = Math.min(24 * 60 - p2Dur, chosenEnd + 10);
+      const sleepWin = getSleepWindowForDate(pinned.date);
+      const hitsSleep = !isRecurringDoneOnDate('sleep', pinned.date) && p2Start < sleepWin.end && (p2Start + p2Dur) > sleepWin.start;
+      if (!hitsSleep) {
+        state.schedule = state.schedule.filter(s => s.taskId !== part2Target.id);
+        state.pinnedStartByTaskDate[`${part2Target.id}::${pinned.date}`] = {
+          startMin: p2Start,
+          endMin: p2Start + p2Dur
+        };
+        part2Target.targetDates = [pinned.date];
+        part2Target.deferredAfterOthers = false;
+      }
+    }
 
     saveState(true);
     generateSchedule({ targetDatesSet: affectedDates, preserveExisting: true });
     renderProfileHub();
-    const label = matchingTasks.length > 1 ? `${baseKey} (all ${matchingTasks.length} parts)` : primary.title;
-    appendBubble(feedId, `Moved "${label}" to ${pinned.date} ${toHHMM(chosenStart)}–${toHHMM(chosenStart + totalDur)}.`, 'left');
+    appendBubble(feedId, `Moved "${moveTask.title}" to ${pinned.date} ${toHHMM(chosenStart)}–${toHHMM(chosenEnd)}.`, 'left');
     return;
   }
+
+
 
 
   const incompMatch = trimmed.match(/^incomp\s*-\s*(.+)$/i);
