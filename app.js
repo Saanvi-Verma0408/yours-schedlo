@@ -1896,14 +1896,18 @@ function appendAutoSleepSlots(slots, taskDatesSet) {
         }
       }
     } else {
-      // Only move sleep if it actually overlaps a scheduled task
-      const taskInSleepWindow = overlapsDay(preferredStart, preferredEnd);
-      if (taskInSleepWindow && dateStr === todayISO && nowMin >= preferredStart && nowMin <= preferredEnd + MAX_SLEEP_OVERRIDE_MIN) {
-        const lastTaskEnd = Math.max(
-          ...daySlots.map(s => (typeof s.endMin === 'number' ? s.endMin : toMin(s.end)))
+      // If any task overlaps or pushes into the sleep window, start Sleep right after the latest blocking task ends
+      const blockingSlots = daySlots.filter(s => {
+        const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
+        const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
+        return preferredStart < sEnd && preferredEnd > sStart;
+      });
+      if (blockingSlots.length) {
+        const latestEnd = Math.max(
+          ...blockingSlots.map(s => (typeof s.endMin === 'number' ? s.endMin : toMin(s.end)))
         ) % (24 * 60);
-        if (canFitAt(lastTaskEnd, sleepDur)) {
-          chosenStart = lastTaskEnd;
+        if (canFitAt(latestEnd, sleepDur)) {
+          chosenStart = latestEnd;
         }
       }
     }
@@ -2303,7 +2307,8 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
           }
         } else if (task.relativeAnchor.relation === 'after') {
           const limit = (targetDate === deadlineDate && effMins != null) ? effMins : 24 * 60;
-          const found = findEarliestSlotInRange(targetDate, anchorSlot.end, dur, limit, false);
+          const minAfter = anchorSlot.end + 10;
+          const found = findEarliestSlotInRange(targetDate, minAfter, dur, limit, false);
           if (found) {
             pushSlot(task, targetDate, found.start, found.end, false, false);
             return;
@@ -2528,7 +2533,8 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
         const dur = task.estimatedMinutes;
         const targetDate = anchorSlot.date || dateStr;
         if (task.relativeAnchor.relation === 'after') {
-          let cursor = Math.max(anchorSlot.end, targetDate === todayISO ? nowFloor : 0);
+          const minAfter = anchorSlot.end + 10;
+          let cursor = Math.max(cursorsByDate.get(dateStr) ?? baseCursor, minAfter, targetDate === todayISO ? nowFloor : 0);
           const limit = Math.max(activeSpan[1] - freeBufferMin, cursor + dur);
           while (
             cursor + dur <= limit &&
@@ -2541,7 +2547,7 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
             cursorsByDate.set(targetDate, Math.max(cursorsByDate.get(targetDate) ?? 0, cursor + dur + 10));
             return true;
           }
-        } else if (task.relativeAnchor.relation === 'before') {
+        }else if (task.relativeAnchor.relation === 'before') {
           const found = findLatestSlotBefore(targetDate, 0, dur, anchorSlot.start);
           if (found) {
             pushSlot(task, targetDate, found.start, found.end, false, Boolean(task.isRecurring));
