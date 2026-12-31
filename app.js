@@ -1190,7 +1190,7 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
         s => s.isSleep || s.isRecurringAnchor || (s.taskId && !removedIds.has(s.taskId) && state.tasks.some(t => t.id === s.taskId && t.isRecurring))
       );
       saveState(true);
-      deleteCloudTasksByIds(Array.from(removedIds));
+      await deleteCloudTasksByIds(Array.from(removedIds));
       generateSchedule({ preserveExisting: true });
       renderProfileHub();
       appendBubble(feedId, 'Cleared all day-to-day tasks (recurring tasks kept).', 'left');
@@ -1731,6 +1731,7 @@ async function sendChat(channel) {
     console.error('sendChat error:', err);
     appendBubble(cfg.feed, `Error: ${err?.message || 'something broke while running that command.'}`, 'left');
   }
+}
 
 function startUrlLimitTimer(url, limitMin) {
   if (focusTimer) clearInterval(focusTimer);
@@ -2151,6 +2152,14 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     const dayCeiling = d => (d === deadlineDate && effMins != null) ? effMins : 24 * 60;
     const overlapsSleepWindow = (d, startMin, endMin) => {
       if (isRecurringDoneOnDate('sleep', d)) return false;
+      const win = getSleepWindowForDate(d);
+      const wStart = win.start;
+      const wEnd = win.end;
+      if (wEnd <= 24 * 60) return startMin < wEnd && endMin > wStart;
+      return (startMin < 24 * 60 && endMin > wStart) || (startMin < (wEnd - 24 * 60) && endMin > 0);
+    };
+
+    if (task.splittability === 'yes' && dur >= 90 && !task.relativeAnchor) {
       const chunks = getSplitDurations(task, 60);
       if (chunks.length > 1) {
         const orderedDates = filteredDates.slice().sort((a, b) => a.localeCompare(b));
@@ -2178,7 +2187,6 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
           }
         }
         if (placedCount === chunks.length) return;
-        // Clean up partial chunks if not all fit, then fall through to normal placement
         for (let i = slots.length - 1; i >= 0; i--) {
           if (slots[i].taskId === task.id) slots.splice(i, 1);
         }
@@ -2522,7 +2530,11 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
 
   // 4. Floating recurring
   for (const t of floatingRecurring) {
+    const cadenceSet = t.deadlineMeta?.cadence && Array.isArray(t.deadlineMeta.dates)
+      ? new Set(t.deadlineMeta.dates)
+      : null;
     for (const d of horizonDates) {
+      if (cadenceSet && !cadenceSet.has(d)) continue;
       const dowKey = dayKeys[new Date(`${d}T00:00:00`).getDay()];
       const dayAllowed = !t.targetDays?.length || t.targetDays.includes(dowKey);
       if (!dayAllowed) continue;
