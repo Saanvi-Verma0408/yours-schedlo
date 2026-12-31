@@ -1811,6 +1811,28 @@ function appendAutoSleepSlots(slots, taskDatesSet) {
         }
       }
       if (!shifted) {
+        // Prefer keeping full sleepDur on a later start before trimming
+        for (let offset = 70; offset <= 180; offset += 10) {
+          const cand = (preferredStart + offset) % (24 * 60);
+          if (canFitAt(cand, sleepDur)) {
+            chosenStart = cand;
+            shifted = true;
+            break;
+          }
+        }
+      }
+      if (!shifted) {
+        // Prefer keeping full sleepDur on a later start before trimming
+        for (let offset = 70; offset <= 180; offset += 10) {
+          const cand = (preferredStart + offset) % (24 * 60);
+          if (canFitAt(cand, sleepDur)) {
+            chosenStart = cand;
+            shifted = true;
+            break;
+          }
+        }
+      }
+      if (!shifted) {
         const minSleepDur = Math.max(180, sleepDur - MAX_SLEEP_OVERRIDE_MIN);
         for (let d = sleepDur - 10; d >= minSleepDur; d -= 10) {
           for (const cand of [preferredStart, ...candidates]) {
@@ -1867,6 +1889,22 @@ function seededShuffle(list, seed) {
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
   return arr;
+}
+
+function getSplitDurations(task, maxChunkMin = 60) {
+  const dur = Math.max(10, Number(task.estimatedMinutes) || 30);
+  if (task.splittability !== 'yes' || dur <= maxChunkMin) return [dur];
+  const parts = Math.ceil(dur / maxChunkMin);
+  const base = Math.floor(dur / parts / 10) * 10 || 10;
+  const chunks = Array(parts).fill(base);
+  let remainder = dur - base * parts;
+  let i = 0;
+  while (remainder > 0) {
+    chunks[i % parts] += 10;
+    remainder -= 10;
+    i += 1;
+  }
+  return chunks.filter(Boolean);
 }
 
 /* SCHEDULER & LEDGERS */
@@ -2088,6 +2126,44 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
     const effMins = effectiveDeadlineMinutes(task);
     const dur = task.estimatedMinutes;
 
+    if (task.splittability === 'yes' && dur >= 90 && !task.relativeAnchor) {
+      const chunks = getSplitDurations(task, 60);
+      if (chunks.length > 1) {
+        const orderedDates = filteredDates.slice().sort((a, b) => a.localeCompare(b));
+        let placedCount = 0;
+        for (let idx = 0; idx < chunks.length; idx++) {
+          const chunkDur = chunks[idx];
+          let placed = false;
+          for (const d of orderedDates) {
+            const ceil = Math.min(activeSpan[1] - freeBufferMin, dayCeiling(d));
+            const floor = d === todayISO ? Math.max(activeSpan[0], nowFloor) : activeSpan[0];
+            for (let probe = floor; probe + chunkDur <= ceil; probe += 10) {
+              const probeEnd = probe + chunkDur;
+              if (
+                !isUnavailableSlot(d, probe, probeEnd) &&
+                !overlapsExisting(d, probe, probeEnd) &&
+                !overlapsSleepWindow(d, probe, probeEnd)
+              ) {
+                pushSlot(task, d, probe, probeEnd, false, false, idx, `(${idx + 1}/${chunks.length})`);
+                placed = true;
+                placedCount += 1;
+                break;
+              }
+            }
+            if (placed) break;
+          }
+        }
+        if (placedCount === chunks.length) return;
+        // Clean up partial chunks if not all fit, then fall through to normal placement
+        for (let i = slots.length - 1; i >= 0; i--) {
+          if (slots[i].taskId === task.id) slots.splice(i, 1);
+        }
+        for (const k of Array.from(placedTaskDates)) {
+          if (k.startsWith(`${task.id}::`)) placedTaskDates.delete(k);
+        }
+      }
+    }
+
     if (task.relativeAnchor && !task.deferredAfterOthers) {
       for (const d of filteredDates) {
         const anchorSlot = findAnchorSlotOnDate(d, task.relativeAnchor.targetTitle, task.relativeAnchor.relation);
@@ -2097,7 +2173,9 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
           ? Math.min(anchorSlot.start, effMins)
           : anchorSlot.start;
         if (task.relativeAnchor.relation === 'before') {
-          const found = findLatestSlotBefore(targetDate, 0, dur, ceiling);
+          const spanStart = getActiveDaySpan()[0];
+          const found = findLatestSlotBefore(targetDate, spanStart, dur, ceiling)
+            || findLatestSlotBefore(targetDate, 0, dur, ceiling);
           if (found) {
             pushSlot(task, targetDate, found.start, found.end, false, false);
             return;
@@ -2273,6 +2351,33 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
 
     if (task.splittability === 'yes' && Array.isArray(task.preferredRanges) && task.preferredRanges.length > 1) {
       return placeInExplicitRanges(task, dateStr, task.preferredRanges);
+    }
+
+    if (task.splittability === 'yes' && !task.isRecurring && !task.relativeAnchor && (task.estimatedMinutes || 0) >= 90) {
+      const chunks = getSplitDurations(task, 60);
+      if (chunks.length > 1) {
+        let cursor = Math.max(cursorsByDate.get(dateStr) ?? baseCursor, todayFloor);
+        const placedChunks = [];
+        for (const chunkDur of chunks) {
+          while (
+            cursor + chunkDur <= activeSpan[1] - freeBufferMin &&
+            (isUnavailableSlot(dateStr, cursor, cursor + chunkDur) ||
+              overlapsExisting(dateStr, cursor, cursor + chunkDur))
+          ) {
+            cursor += 10;
+          }
+          if (cursor + chunkDur > activeSpan[1] - freeBufferMin) break;
+          placedChunks.push({ start: cursor, end: cursor + chunkDur });
+          cursor += chunkDur + 10;
+        }
+        if (placedChunks.length === chunks.length) {
+          placedChunks.forEach((seg, idx) => {
+            pushSlot(task, dateStr, seg.start, seg.end, false, false, idx, `(${idx + 1}/${placedChunks.length})`);
+          });
+          cursorsByDate.set(dateStr, cursor);
+          return true;
+        }
+      }
     }
 
     if ((forceAnchor || !task.deferredAfterOthers) && typeof task.preferredStart === 'number') {
