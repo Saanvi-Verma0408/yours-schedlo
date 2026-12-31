@@ -1191,6 +1191,7 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
       }
     }
 
+    const sleepWin = getSleepWindowForDate(pinned.date);
     const inOrAtSleep =
       pinned.label === 'now' &&
       !isRecurringDoneOnDate('sleep', pinned.date) &&
