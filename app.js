@@ -1609,7 +1609,11 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
     id: taskId,
     title,
     isRecurring: Boolean(isRecurring),
-    targetDates: isRecurring ? [] : expandedEverydayDates,
+    targetDates: isRecurring
+      ? []
+      : (deadlineMeta?.dates?.length
+          ? deadlineMeta.dates.slice(0, 14)
+          : expandedEverydayDates),
     targetDays: newDays,
     preferredStart: preferredRange ? preferredRange.start : null,
     preferredEnd: preferredRange ? preferredRange.end : null,
@@ -2517,8 +2521,12 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
 
   // 5. Other pinned tasks
   for (const t of pinnedTasks) {
+    const allowedDates = t.deadlineMeta?.cadence && Array.isArray(t.deadlineMeta.dates)
+      ? new Set(t.deadlineMeta.dates)
+      : null;
     for (const d of t.targetDates) {
       if (targetDatesSet && !targetDatesSet.has(d)) continue;
+      if (allowedDates && !allowedDates.has(d)) continue;
       const ok = placeOnDate(t, d, false, Boolean(t.relativeAnchor));
       if (!ok && t.relativeAnchor) deferredRelatives.push({ task: t, date: d });
     }
