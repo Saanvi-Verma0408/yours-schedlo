@@ -1053,7 +1053,7 @@ function handleIncompleteCommand(rawBody, feedId) {
   );
 }
 
-function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = false) {
+async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = false) {
   const trimmed = text.trim();
 
   // Resolve pending yes/no for placing a task inside unavailable time
@@ -1062,7 +1062,7 @@ function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = false) {
     const pending = pendingUnavailableOverride;
     pendingUnavailableOverride = null;
     if (ans === 'yes' || ans === 'y') {
-      runTaskCommand(pending.text, pending.isRecurring, pending.feedId, true);
+      await runTaskCommand(pending.text, pending.isRecurring, pending.feedId, true);
     } else {
       appendBubble(feedId, 'Okay, skipped adding that task during unavailable time.', 'left');
     }
@@ -1161,7 +1161,7 @@ function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = false) {
       state.completedRecurringByDate = {};
       state.clearedRecurringKeys = [];
       saveState(true);
-      deleteCloudTasksByIds(Array.from(removedIds));
+      await deleteCloudTasksByIds(Array.from(removedIds));
       generateSchedule({ preserveExisting: false });
       renderProfileHub();
       appendBubble(feedId, 'Cleared all recurring tasks and regenerated schedule.', 'left');
@@ -1634,7 +1634,7 @@ function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = false) {
   }
 
   if (!bypassUnavailable && preferredRange) {
-    const checkDate = Array.from(pinnedDates)[0] || localDateISO(0);
+    const checkDate = expandedEverydayDates[0] || Array.from(pinnedDates)[0] || localDateISO(0);
     if (isUnavailableSlot(checkDate, preferredRange.start, preferredRange.end)) {
       pendingUnavailableOverride = { text, isRecurring, feedId };
       appendBubble(
@@ -1671,7 +1671,7 @@ function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = false) {
   appendBubble(feedId, `${verb} "${title}" (${learnedEst}m${slotNote}${cadenceNote}, split: ${splittability})${note}.`, 'left');
 }
 
-function sendChat(channel) {
+async function sendChat(channel) {
   const map = {
     setup: { input: 'setupChatInput', feed: 'setupChatFeed', recurring: true },
     recurring: { input: 'recurringChatInput', feed: 'recurringChatFeed', recurring: true },
@@ -1710,7 +1710,7 @@ function sendChat(channel) {
   const precedingCommand = trailingRegen ? raw.replace(/;\s*regenerate\s*$/i, '').trim() : raw;
 
   if (precedingCommand) {
-    runTaskCommand(precedingCommand, cfg.recurring, cfg.feed);
+    await runTaskCommand(precedingCommand, cfg.recurring, cfg.feed);
   }
   if (trailingRegen) {
     state.shuffleSeed = (state.shuffleSeed || 1) + 1;
@@ -2133,10 +2133,11 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
 
     if (!filteredDates.length) return;
 
-    const effMins = effectiveDeadlineMinutes(task);
+     const effMins = effectiveDeadlineMinutes(task);
     const dur = task.estimatedMinutes;
-
-    if (task.splittability === 'yes' && dur >= 90 && !task.relativeAnchor) {
+    const dayCeiling = d => (d === deadlineDate && effMins != null) ? effMins : 24 * 60;
+    const overlapsSleepWindow = (d, startMin, endMin) => {
+      if (isRecurringDoneOnDate('sleep', d)) return false;
       const chunks = getSplitDurations(task, 60);
       if (chunks.length > 1) {
         const orderedDates = filteredDates.slice().sort((a, b) => a.localeCompare(b));
@@ -2201,15 +2202,7 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       }
     }
 
-    const dayCeiling = d => (d === deadlineDate && effMins != null) ? effMins : 24 * 60;
-    const overlapsSleepWindow = (d, startMin, endMin) => {
-      if (isRecurringDoneOnDate('sleep', d)) return false;
-      const win = getSleepWindowForDate(d);
-      const wStart = win.start;
-      const wEnd = win.end;
-      if (wEnd <= 24 * 60) return startMin < wEnd && endMin > wStart;
-      return (startMin < 24 * 60 && endMin > wStart) || (startMin < (wEnd - 24 * 60) && endMin > 0);
-    };
+    
     const findFreeOutsideSleep = (d, searchStart, ceil) => {
       const floor = d === todayISO ? Math.max(searchStart, nowFloor) : searchStart;
       let probe = floor;
