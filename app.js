@@ -1155,14 +1155,13 @@ function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = false) {
       const removedIds = new Set(removed.map(t => t.id));
       for (const r of removed) {
         if (!state.clearedTaskIds.includes(r.id)) state.clearedTaskIds.push(r.id);
-        const rKey = `${r.title.toLowerCase()}::${(r.targetDays || []).slice().sort().join(',')}`;
-        if (!state.clearedRecurringKeys.includes(rKey)) state.clearedRecurringKeys.push(rKey);
       }
       state.tasks = state.tasks.filter(t => !t.isRecurring);
       state.schedule = state.schedule.filter(s => !removedIds.has(s.taskId) && !s.isRecurringAnchor);
       state.completedRecurringByDate = {};
       state.clearedRecurringKeys = [];
       saveState(true);
+      deleteCloudTasksByIds(Array.from(removedIds));
       generateSchedule({ preserveExisting: false });
       renderProfileHub();
       appendBubble(feedId, 'Cleared all recurring tasks and regenerated schedule.', 'left');
@@ -2249,7 +2248,7 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       const found = findEarliestSlotInRange(d, activeSpan[0], dur, ceil, true)
         || findEarliestSlotInRange(d, 0, dur, 24 * 60, true);
       if (found) {
-        pushSlot(task, d, found.start, found.end, false, true);
+        pushSlot(task, d, found.start, found.end, false, false);
         return;
       }
     }
@@ -2358,11 +2357,20 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       if (chunks.length > 1) {
         let cursor = Math.max(cursorsByDate.get(dateStr) ?? baseCursor, todayFloor);
         const placedChunks = [];
+        const overlapsSleepWindow = (d, startMin, endMin) => {
+          if (isRecurringDoneOnDate('sleep', d)) return false;
+          const win = getSleepWindowForDate(d);
+          const wStart = win.start;
+          const wEnd = win.end;
+          if (wEnd <= 24 * 60) return startMin < wEnd && endMin > wStart;
+          return (startMin < 24 * 60 && endMin > wStart) || (startMin < (wEnd - 24 * 60) && endMin > 0);
+        };
         for (const chunkDur of chunks) {
           while (
             cursor + chunkDur <= activeSpan[1] - freeBufferMin &&
             (isUnavailableSlot(dateStr, cursor, cursor + chunkDur) ||
-              overlapsExisting(dateStr, cursor, cursor + chunkDur))
+              overlapsExisting(dateStr, cursor, cursor + chunkDur) ||
+              overlapsSleepWindow(dateStr, cursor, cursor + chunkDur))
           ) {
             cursor += 10;
           }
