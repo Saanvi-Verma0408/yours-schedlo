@@ -1191,6 +1191,21 @@ async function runTaskCommand(text, isRecurring, feedId, bypassUnavailable = fal
       }
     }
 
+    const inOrAtSleep =
+      pinned.label === 'now' &&
+      !isRecurringDoneOnDate('sleep', pinned.date) &&
+      chosenStart <= sleepWin.end &&
+      chosenEnd >= sleepWin.start - 60;
+
+    if (inOrAtSleep) {
+      state.pinnedSleepByDate = state.pinnedSleepByDate || {};
+      state.pinnedSleepByDate[pinned.date] = {
+        startMin: chosenEnd,
+        durationMin: sleepWin.duration
+      };
+      state.schedule = state.schedule.filter(s => !(s.isSleep && s.date === pinned.date));
+    }
+
     saveState(true);
     generateSchedule({ targetDatesSet: affectedDates, preserveExisting: true });
     renderProfileHub();
@@ -1864,17 +1879,31 @@ function appendAutoSleepSlots(slots, taskDatesSet) {
         && !isUnavailableSlot(nextDate, 0, part2End);
     };
 
-    let chosenStart = preferredStart;
-    let chosenDur = sleepDur;
+    const pinnedSleep = state.pinnedSleepByDate?.[dateStr];
+    let chosenStart = pinnedSleep ? pinnedSleep.startMin : preferredStart;
+    let chosenDur = pinnedSleep ? Math.max(60, pinnedSleep.durationMin || sleepDur) : sleepDur;
 
-    // Only move sleep if it actually overlaps a scheduled task
-    const taskInSleepWindow = overlapsDay(preferredStart, preferredEnd);
-    if (taskInSleepWindow && dateStr === todayISO && nowMin >= preferredStart && nowMin <= preferredEnd + MAX_SLEEP_OVERRIDE_MIN) {
-      const lastTaskEnd = Math.max(
-        ...daySlots.map(s => (typeof s.endMin === 'number' ? s.endMin : toMin(s.end)))
-      ) % (24 * 60);
-      if (canFitAt(lastTaskEnd, sleepDur)) {
-        chosenStart = lastTaskEnd;
+    if (pinnedSleep) {
+      delete state.pinnedSleepByDate[dateStr];
+      if (!canFitAt(chosenStart, chosenDur)) {
+        const minSleepDur = Math.max(180, chosenDur - MAX_SLEEP_OVERRIDE_MIN);
+        for (let d = chosenDur - 10; d >= minSleepDur; d -= 10) {
+          if (canFitAt(chosenStart, d)) {
+            chosenDur = d;
+            break;
+          }
+        }
+      }
+    } else {
+      // Only move sleep if it actually overlaps a scheduled task
+      const taskInSleepWindow = overlapsDay(preferredStart, preferredEnd);
+      if (taskInSleepWindow && dateStr === todayISO && nowMin >= preferredStart && nowMin <= preferredEnd + MAX_SLEEP_OVERRIDE_MIN) {
+        const lastTaskEnd = Math.max(
+          ...daySlots.map(s => (typeof s.endMin === 'number' ? s.endMin : toMin(s.end)))
+        ) % (24 * 60);
+        if (canFitAt(lastTaskEnd, sleepDur)) {
+          chosenStart = lastTaskEnd;
+        }
       }
     }
 
@@ -2577,7 +2606,7 @@ function buildSlotsForDates(targetDatesSet, existingSlotsToKeep = [], shuffleFlo
       if (s.isSleep || !s.taskId || !activePendingIds.has(s.taskId)) continue;
       if (reshuffleTaskIds && reshuffleTaskIds.has(s.taskId)) continue;
       const taskObj = pending.find(t => t.id === s.taskId);
-      if (taskObj?.isRecurring || taskObj?.relativeAnchor || (taskObj && hasDeadlineDateOrMins(taskObj))) continue;
+      if (taskObj?.isRecurring || taskObj?.relativeAnchor) continue;
       if (targetDatesSet && !targetDatesSet.has(s.date)) continue;
       const sStart = typeof s.startMin === 'number' ? s.startMin : toMin(s.start);
       const sEnd = typeof s.endMin === 'number' ? s.endMin : toMin(s.end);
